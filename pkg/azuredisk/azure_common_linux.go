@@ -662,7 +662,7 @@ func (d *Driver) GetVolumeStats(_ context.Context, m *mount.SafeFormatAndMount, 
 // unmountAndInvalidateDevice shuts down the fs, unmounts the staging path and invalidates the backing device's caches
 // so any pending changes are flushed, mitigating cache inconsistencies especially with SCSI devices.
 // The fs shutdown and device cache invalidation are best-effort; only an unmount error is returned.
-func unmountAndInvalidateDevice(stagingTargetPath string, io azureutils.IOHandler, m *mount.SafeFormatAndMount, enableSCSIDeviceDeletion bool) error {
+func unmountAndInvalidateDevice(stagingTargetPath string, io azureutils.IOHandler, m *mount.SafeFormatAndMount) error {
 	// Resolve the underlying block device while still mounted.
 	devicePath, _, err := getDeviceNameFromMount(m, stagingTargetPath)
 	if err != nil {
@@ -674,9 +674,9 @@ func unmountAndInvalidateDevice(stagingTargetPath string, io azureutils.IOHandle
 	}
 	wholeDiskName := wholeDiskNameRegexp.FindString(filepath.Base(devicePath))
 	// Shut down the fs before unmounting so a private clone can't keep it alive and re-dirty the cache.
-	// Only do so when the SCSI device is deleted afterwards; otherwise a same-node NodeStageVolume can
-	// remount the shut-down superblock and get EIO on every I/O.
-	if enableSCSIDeviceDeletion && strings.HasPrefix(wholeDiskName, "sd") {
+	// Only do so for SCSI disks since NodeStageVolume can return a shut down fs if the block device never ends up going away,
+	// and a future PR will resolve the LUN reuse issue for NVMe disks as well.
+	if strings.HasPrefix(wholeDiskName, "sd") {
 		if err := shutdownFilesystem(stagingTargetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			klog.Errorf("shutdownFilesystem - %v", err)
 		}
@@ -702,9 +702,9 @@ func unmountAndInvalidateDevice(stagingTargetPath string, io azureutils.IOHandle
 		}
 	}
 
-	// Optionally delete SCSI devices so the next NodeStageVolume sees a fresh one. NVMe has no per-disk
+	// Delete SCSI devices so the next NodeStageVolume sees a fresh one. NVMe has no per-disk
 	// equivalent and will be handled by an identity check in NodeStageVolume instead (ToDo).
-	if enableSCSIDeviceDeletion && strings.HasPrefix(wholeDiskName, "sd") {
+	if strings.HasPrefix(wholeDiskName, "sd") {
 		deletePath := filepath.Join(sysClassBlockPath, wholeDiskName, "device", "delete")
 		if err := io.WriteFile(deletePath, []byte("1"), 0200); err != nil {
 			klog.Errorf("unmountAndInvalidateDevice - failed to delete SCSI disk %s: %v", wholeDiskName, err)
