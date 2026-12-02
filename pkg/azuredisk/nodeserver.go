@@ -874,6 +874,34 @@ func (d *Driver) getNodeTopologyZone(ctx context.Context) (cloudprovider.Zone, e
 	return d.cloud.GetZone(ctx)
 }
 
+// getNodeInstanceType resolves the local node's VM size when a label lookup
+// fails. Read IMDS directly on every OS: the provider's InstanceType path may
+// require node/hostname matching and additional clients. Without IMDS, use ARM
+// only when its clients are initialized. Never accept partial data with an error.
+func (d *Driver) getNodeInstanceType(ctx context.Context) (string, error) {
+	if d.cloud.UseInstanceMetadata {
+		if d.cloud.Metadata == nil {
+			return "", fmt.Errorf("instance metadata client is not initialized")
+		}
+		metadata, err := d.cloud.Metadata.GetMetadata(ctx, azcache.CacheReadTypeDefault)
+		if err != nil {
+			return "", err
+		}
+		if metadata == nil || metadata.Compute == nil || metadata.Compute.VMSize == "" {
+			return "", fmt.Errorf("instance metadata VM size is not initialized")
+		}
+		return metadata.Compute.VMSize, nil
+	}
+	if d.cloud.VMSet == nil || d.cloud.ComputeClientFactory == nil {
+		return "", fmt.Errorf("cloud VMSet or compute client is not initialized")
+	}
+	instanceType, err := d.cloud.VMSet.GetInstanceTypeByNodeName(ctx, d.NodeID)
+	if err != nil {
+		return "", err
+	}
+	return instanceType, nil
+}
+
 // NodeGetInfo return info of the node on which this plugin is running
 func (d *Driver) NodeGetInfo(ctx context.Context, _ *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
 	topology := &csi.Topology{
@@ -881,6 +909,7 @@ func (d *Driver) NodeGetInfo(ctx context.Context, _ *csi.NodeGetInfoRequest) (*c
 	}
 
 	var failureDomainFromLabels, instanceTypeFromLabels string
+	var labelLookupFailed bool
 	var err error
 
 	if d.supportZone {
@@ -893,6 +922,7 @@ func (d *Driver) NodeGetInfo(ctx context.Context, _ *csi.NodeGetInfoRequest) (*c
 		var cloudErr error
 		if d.getNodeInfoFromLabels {
 			failureDomainFromLabels, instanceTypeFromLabels, err = GetNodeInfoFromLabels(ctx, d.NodeID, d.cloud.KubeClient)
+			labelLookupFailed = err != nil
 		}
 		if !d.getNodeInfoFromLabels || (failureDomainFromLabels == "" && cloudConfigured) {
 			zone, cloudErr = d.getNodeTopologyZone(ctx)
@@ -931,7 +961,7 @@ func (d *Driver) NodeGetInfo(ctx context.Context, _ *csi.NodeGetInfoRequest) (*c
 		}
 	}
 
-	// Lazily compute and cache maxDataDiskCount on first call
+	// Compute automatic capacity on each call so registration retries can recover.
 	maxDataDiskCount := d.VolumeAttachLimit
 	if maxDataDiskCount < 0 {
 		var instanceType string
@@ -939,6 +969,13 @@ func (d *Driver) NodeGetInfo(ctx context.Context, _ *csi.NodeGetInfoRequest) (*c
 		if d.getNodeInfoFromLabels {
 			if instanceTypeFromLabels == "" {
 				_, instanceTypeFromLabels, err = GetNodeInfoFromLabels(ctx, d.NodeID, d.cloud.KubeClient)
+				labelLookupFailed = labelLookupFailed || err != nil
+			}
+			if instanceTypeFromLabels == "" && labelLookupFailed {
+				instanceType, err = d.getNodeInstanceType(ctx)
+				if _, known := GetMaxDataDiskCount(instanceType); err != nil || !known {
+					return nil, status.Errorf(codes.Unavailable, "attachment capacity is not initialized for node(%s): instance type(%s), cloud lookup: %v", d.NodeID, instanceType, err)
+				}
 			}
 		} else {
 			if runtime.GOOS == "windows" && d.cloud.UseInstanceMetadata && d.cloud.Metadata != nil {

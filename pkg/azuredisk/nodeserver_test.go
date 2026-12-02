@@ -820,6 +820,247 @@ func TestNodeGetInfoWithoutZoneSupport(t *testing.T) {
 	require.Equal(t, map[string]string{topologyKey: ""}, resp.AccessibleTopology.Segments)
 }
 
+// A failed label lookup must not publish the default 16 disks merely because
+// cloud topology is ready. These real SKU entries support only four data disks.
+func TestNodeGetInfoAttachLimitFromMetadata(t *testing.T) {
+	for _, labels := range []string{"failed GET", "nil client", "empty labels"} {
+		for _, tc := range []struct {
+			name, size string
+			reserved   int64
+			limit      int64
+			want       int64
+			code       codes.Code
+		}{
+			{name: "B2s", size: "Standard_B2s", limit: -1, want: 4},
+			{name: "D2s_v3", size: "Standard_D2s_v3", limit: -1, want: 4},
+			{name: "reserved slot", size: "Standard_B2s", reserved: 1, limit: -1, want: 3},
+			{name: "empty VM size", limit: -1, code: codes.Unavailable},
+			{name: "unknown capacity", size: "Standard_unknown", limit: -1, code: codes.Unavailable},
+			{name: "explicit zero", reserved: 1, limit: 0, want: 0},
+			{name: "explicit positive", reserved: 1, limit: 7, want: 7},
+		} {
+			t.Run(labels+"/"+tc.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = fmt.Fprintf(w, `{"compute":{"location":"centralus","zone":"2","vmSize":%q}}`, tc.size)
+				}))
+				defer server.Close()
+				metadata, err := azure.NewInstanceMetadataService(server.URL)
+				require.NoError(t, err)
+				d := &Driver{supportZone: true, getNodeInfoFromLabels: true, cloud: &azure.Cloud{}}
+				d.NodeID = "node1"
+				d.VolumeAttachLimit = tc.limit
+				d.ReservedDataDiskSlotNum = tc.reserved
+				d.cloud.UseInstanceMetadata = true
+				d.cloud.Metadata = metadata
+				if labels != "nil client" {
+					client := fake.NewClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: d.NodeID}})
+					if labels == "failed GET" {
+						client.PrependReactor("get", "nodes", func(clienttesting.Action) (bool, k8sruntime.Object, error) {
+							return true, nil, errors.New("API unavailable")
+						})
+					}
+					d.cloud.KubeClient = client
+				}
+				resp, err := d.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+				require.Equal(t, tc.code, status.Code(err), "error: %v", err)
+				require.Equal(t, tc.limit, d.VolumeAttachLimit, "automatic capacity must not be cached in the option")
+				if tc.code != codes.OK {
+					require.Nil(t, resp)
+					return
+				}
+				require.Equal(t, tc.want, resp.MaxVolumesPerNode)
+				require.Equal(t, "centralus-2", resp.AccessibleTopology.Segments[topologyKey])
+			})
+		}
+	}
+}
+
+func TestNodeGetInfoAttachLimitFromARM(t *testing.T) {
+	for _, tc := range []struct {
+		name, size string
+		err        error
+		code       codes.Code
+	}{
+		{name: "B2s", size: "Standard_B2s"},
+		{name: "D2s_v3", size: "Standard_D2s_v3"},
+		{name: "empty type", code: codes.Unavailable},
+		{name: "unknown capacity", size: "Standard_unknown", code: codes.Unavailable},
+		{name: "API failure", err: errors.New("ARM unavailable"), code: codes.Unavailable},
+		{name: "partial result with error", size: "Standard_B2s", err: errors.New("ARM unavailable"), code: codes.Unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			d := &Driver{supportZone: true, getNodeInfoFromLabels: true, cloud: &azure.Cloud{}}
+			d.NodeID = "node1"
+			d.VolumeAttachLimit = -1
+			d.ReservedDataDiskSlotNum = 1
+			vmSet := azure.NewMockVMSet(ctrl)
+			d.cloud.VMSet = vmSet
+			d.cloud.ComputeClientFactory = mock_azclient.NewMockClientFactory(ctrl)
+			vmSet.EXPECT().GetZoneByNodeName(gomock.Any(), gomock.Any()).Return(cloudprovider.Zone{FailureDomain: "centralus-2"}, nil)
+			vmSet.EXPECT().GetInstanceTypeByNodeName(gomock.Any(), d.NodeID).Return(tc.size, tc.err)
+			resp, err := d.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
+			if tc.code != codes.OK {
+				require.Nil(t, resp)
+				return
+			}
+			require.Equal(t, int64(3), resp.MaxVolumesPerNode)
+		})
+	}
+}
+
+// Disable zone support to exercise capacity failures independently of topology.
+// This also verifies that partially initialized clients cannot panic on any OS.
+func TestNodeGetInfoAttachLimitUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, client string
+		httpStatus         int
+	}{
+		{name: "missing compute", body: `{}`, client: "imds"},
+		{name: "null metadata", body: `null`, client: "imds"},
+		{name: "empty VM size", body: `{"compute":{}}`, client: "imds"},
+		{name: "metadata error", client: "imds", httpStatus: http.StatusServiceUnavailable},
+		{name: "metadata error with body", body: `{"compute":{"vmSize":"Standard_B2s"}}`, client: "imds", httpStatus: http.StatusUnauthorized},
+		{name: "nil metadata client", client: "nil imds"},
+		{name: "nil VMSet", client: "factory only"},
+		{name: "nil factory", client: "VMSet only"},
+		{name: "no clients"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &Driver{getNodeInfoFromLabels: true, cloud: &azure.Cloud{}}
+			d.NodeID = "node1"
+			d.VolumeAttachLimit = -1
+			switch tc.client {
+			case "imds":
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if tc.httpStatus != 0 {
+						w.WriteHeader(tc.httpStatus)
+					}
+					_, _ = io.WriteString(w, tc.body)
+				}))
+				defer server.Close()
+				metadata, err := azure.NewInstanceMetadataService(server.URL)
+				require.NoError(t, err)
+				d.cloud.UseInstanceMetadata = true
+				d.cloud.Metadata = metadata
+			case "nil imds":
+				d.cloud.UseInstanceMetadata = true
+			case "factory only":
+				d.cloud.ComputeClientFactory = mock_azclient.NewMockClientFactory(gomock.NewController(t))
+			case "VMSet only":
+				d.cloud.VMSet = azure.NewMockVMSet(gomock.NewController(t))
+			}
+			resp, err := d.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+			require.Equal(t, codes.Unavailable, status.Code(err), "error: %v", err)
+			require.Nil(t, resp)
+		})
+	}
+}
+
+func TestNodeGetInfoAttachLimitLabelRecovery(t *testing.T) {
+	for _, recoverOnSecondRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recoverOnSecondRead=%t", recoverOnSecondRead), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `{"compute":{"location":"centralus","zone":"2"}}`)
+			}))
+			defer server.Close()
+			metadata, err := azure.NewInstanceMetadataService(server.URL)
+			require.NoError(t, err)
+			d := &Driver{supportZone: true, getNodeInfoFromLabels: true, cloud: &azure.Cloud{}}
+			d.NodeID = "node1"
+			d.VolumeAttachLimit = -1
+			d.ReservedDataDiskSlotNum = 1
+			d.cloud.UseInstanceMetadata = true
+			d.cloud.Metadata = metadata
+			client := fake.NewClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: d.NodeID, Labels: map[string]string{
+				consts.InstanceTypeKey: "Standard_B2s", consts.WellKnownTopologyKey: "centralus-1",
+			}}})
+			calls := 0
+			recovered := false
+			client.PrependReactor("get", "nodes", func(clienttesting.Action) (bool, k8sruntime.Object, error) {
+				calls++
+				if recovered || (recoverOnSecondRead && calls > 1) {
+					return false, nil, nil
+				}
+				return true, nil, errors.New("API unavailable")
+			})
+			d.cloud.KubeClient = client
+			resp, err := d.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+			if recoverOnSecondRead {
+				require.NoError(t, err)
+				require.Equal(t, int64(3), resp.MaxVolumesPerNode)
+			} else {
+				require.Equal(t, codes.Unavailable, status.Code(err))
+				require.Nil(t, resp)
+			}
+			recovered = true
+			resp, err = d.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+			require.NoError(t, err)
+			require.Equal(t, int64(3), resp.MaxVolumesPerNode)
+			require.Equal(t, "centralus-1", resp.AccessibleTopology.Segments[topologyKey])
+			require.Equal(t, int64(-1), d.VolumeAttachLimit)
+		})
+	}
+}
+
+func TestNodeGetInfoAttachLimitMetadataRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		body := `{"compute":{"location":"centralus","zone":"2"}}`
+		originalTransport := http.DefaultTransport
+		http.DefaultTransport = testRoundTripper(func(req *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: req}, nil
+		})
+		defer func() { http.DefaultTransport = originalTransport }()
+		metadata, err := azure.NewInstanceMetadataService("http://imds.test")
+		require.NoError(t, err)
+		d := &Driver{supportZone: true, getNodeInfoFromLabels: true, cloud: &azure.Cloud{}}
+		d.NodeID = "node1"
+		d.VolumeAttachLimit = -1
+		d.ReservedDataDiskSlotNum = 1
+		d.cloud.UseInstanceMetadata = true
+		d.cloud.Metadata = metadata
+		resp, err := d.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.Nil(t, resp)
+		require.Equal(t, 1, calls)
+
+		body = `{"compute":{"location":"centralus","zone":"2","vmSize":"Standard_B2s"}}`
+		resp, err = d.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.Nil(t, resp)
+		require.Equal(t, 1, calls)
+		time.Sleep(azureconsts.MetadataCacheTTL + time.Second)
+		resp, err = d.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+		require.NoError(t, err)
+		require.Equal(t, 2, calls)
+		require.Equal(t, int64(3), resp.MaxVolumesPerNode)
+		require.Equal(t, int64(-1), d.VolumeAttachLimit)
+	})
+}
+
+// Missing/unknown instance-type labels on a successful lookup are pre-existing
+// behavior, not the failed-label fallback regression fixed here.
+func TestNodeGetInfoAttachLimitHealthyLabelCompatibility(t *testing.T) {
+	for _, size := range []string{"", "Standard_unknown", "Standard_B2s"} {
+		t.Run(size, func(t *testing.T) {
+			d := &Driver{supportZone: true, getNodeInfoFromLabels: true, cloud: &azure.Cloud{}}
+			d.NodeID = "node1"
+			d.VolumeAttachLimit = -1
+			d.ReservedDataDiskSlotNum = 1
+			d.cloud.KubeClient = fake.NewClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: d.NodeID, Labels: map[string]string{
+				consts.InstanceTypeKey: size, corev1.LabelHostname: d.NodeID,
+			}}})
+			resp, err := d.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+			require.NoError(t, err)
+			limit, _ := GetMaxDataDiskCount(size)
+			require.Equal(t, limit-1, resp.MaxVolumesPerNode)
+		})
+	}
+}
+
 func TestNodeGetVolumeStats(t *testing.T) {
 	nonexistedPath := "/not/a/real/directory"
 	fakePath := "/tmp/fake-volume-path"
