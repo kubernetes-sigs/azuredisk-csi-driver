@@ -11,14 +11,23 @@ entries:
     - https://raw.githubusercontent.com/kubernetes-sigs/azuredisk-csi-driver/release-1.33/charts/v2.0.0-beta.6/azuredisk-csi-driver-v2.0.0-beta.6.tgz
     version: v2.0.0-beta.6
   - apiVersion: v1
-    appVersion: 1.33.17
-    created: "2026-11-10T23:25:49.330870000Z"
+    appVersion: 1.33.18
+    created: "2026-12-04T14:55:26.961745045-08:00"
     description: Azure disk Container Storage Interface (CSI) Storage Plugin
-    digest: 2832029ba440fde9a9c6d2be758f873a4876153f48722ece2b9a417e049ce2e3
+    digest: d5fbda6826d17b049df7492587c10ed389f4f50d9441a2b673576fc23e5eb563
     name: azuredisk-csi-driver
     urls:
-    - https://raw.githubusercontent.com/kubernetes-sigs/azuredisk-csi-driver/release-1.33/charts/latest/azuredisk-csi-driver-1.33.17.tgz
-    version: 1.33.17
+    - https://raw.githubusercontent.com/kubernetes-sigs/azuredisk-csi-driver/release-1.33/charts/latest/azuredisk-csi-driver-1.33.18.tgz
+    version: 1.33.18
+  - apiVersion: v1
+    appVersion: 1.33.18
+    created: "2026-12-04T14:55:26.963028596-08:00"
+    description: Azure disk Container Storage Interface (CSI) Storage Plugin
+    digest: d5fbda6826d17b049df7492587c10ed389f4f50d9441a2b673576fc23e5eb563
+    name: azuredisk-csi-driver
+    urls:
+    - https://raw.githubusercontent.com/kubernetes-sigs/azuredisk-csi-driver/release-1.33/charts/v1.33.18/azuredisk-csi-driver-1.33.18.tgz
+    version: 1.33.18
   - apiVersion: v1
     appVersion: 1.33.17
     created: "2026-11-10T23:25:49.330926000Z"
@@ -676,4 +685,4 @@ entries:
     urls:
     - https://raw.githubusercontent.com/kubernetes-sigs/azuredisk-csi-driver/release-1.33/charts/v1.1.0/azuredisk-csi-driver-v1.1.0.tgz
     version: v1.1.0
-generated: "2026-11-10T23:25:49.330937000Z"
+generated: "2026-12-04T14:55:26.95921079-08:00"
