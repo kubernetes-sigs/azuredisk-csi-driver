@@ -777,79 +777,6 @@ func TestWholeDiskNameRegexp(t *testing.T) {
 	}
 }
 
-func TestShutdownFilesystem(t *testing.T) {
-	t.Run("non-mountpoint directory reports os.ErrNotExist", func(t *testing.T) {
-		if err := shutdownFilesystem(t.TempDir()); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("shutdownFilesystem on a non-mountpoint = %v, want an error wrapping os.ErrNotExist", err)
-		}
-	})
-
-	t.Run("non-existent path reports os.ErrNotExist", func(t *testing.T) {
-		if err := shutdownFilesystem(filepath.Join(t.TempDir(), "does-not-exist")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("shutdownFilesystem on a non-existent path = %v, want an error wrapping os.ErrNotExist", err)
-		}
-	})
-
-	t.Run("symlink to a directory is rejected with ENOTDIR", func(t *testing.T) {
-		dir := t.TempDir()
-		realDir := filepath.Join(dir, "real")
-		if err := os.Mkdir(realDir, 0o755); err != nil {
-			t.Fatalf("failed to create dir: %v", err)
-		}
-		link := filepath.Join(dir, "link")
-		if err := os.Symlink(realDir, link); err != nil {
-			t.Fatalf("failed to create symlink: %v", err)
-		}
-		if err := shutdownFilesystem(link); !errors.Is(err, unix.ENOTDIR) {
-			t.Fatalf("shutdownFilesystem on a symlink = %v, want an error wrapping unix.ENOTDIR", err)
-		}
-	})
-
-	t.Run("unsupported filesystem (sysfs) swallows ENOTTY", func(t *testing.T) {
-		if err := shutdownFilesystem("/sys"); err != nil {
-			t.Fatalf("shutdownFilesystem(/sys) = %v, want nil (sysfs does not support FS_IOC_SHUTDOWN, so ENOTTY must be swallowed)", err)
-		}
-	})
-
-	t.Run("mountpoint with stubbed ioctl behaves as expected", func(t *testing.T) {
-		for _, tc := range []struct {
-			name    string
-			ret     error
-			wantErr bool
-		}{
-			{"success returns nil", nil, false},
-			{"ENOTTY is swallowed", unix.ENOTTY, false},
-			{"EINVAL is swallowed", unix.EINVAL, false},
-			{"EOPNOTSUPP is swallowed", unix.EOPNOTSUPP, false},
-			{"other error (EIO) is returned", unix.EIO, true},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				orig := ioctlSetPointerInt
-				t.Cleanup(func() { ioctlSetPointerInt = orig })
-				callCount := 0
-				ioctlSetPointerInt = func(_ int, req uint, val int) error {
-					if req != 0x8004587D || val != 0 {
-						t.Errorf("ioctl req = 0x%X, val = 0x%X; want req = FS_IOC_SHUTDOWN (0x8004587D), val = FS_SHUTDOWN_FLAGS_DEFAULT (0x0)", req, val)
-					}
-					callCount++
-					return tc.ret
-				}
-				err := shutdownFilesystem("/sys")
-				if tc.wantErr {
-					if !errors.Is(err, tc.ret) {
-						t.Fatalf("shutdownFilesystem = %v, want an error wrapping %v", err, tc.ret)
-					}
-				} else if err != nil {
-					t.Fatalf("shutdownFilesystem = %v, want nil", err)
-				}
-				if callCount != 1 {
-					t.Fatalf("ioctlSetPointerInt call count = %d, want 1", callCount)
-				}
-			})
-		}
-	})
-}
-
 func TestFlushAndInvalidateBlockDevice(t *testing.T) {
 	t.Run("calls BLKFLSBUF as expected and returns nil", func(t *testing.T) {
 		orig := ioctlSetInt
@@ -918,25 +845,19 @@ func (h *recordingIOHandler) ReadFile(string) ([]byte, error)       { return nil
 
 // installUnmountSeams overrides the unmountAndInvalidateDevice indirection seams (restoring them on
 // cleanup) so the destructive sequence can be driven deterministically without real devices or root.
-// It records the shutdown/unmount/flush steps, in order, into *events.
+// It records the unmount/flush steps, in order, into *events.
 func installUnmountSeams(t *testing.T, devicePath string, devErr, cleanupErr, flushErr error, events *[]string) {
 	t.Helper()
 	origGet := getDeviceNameFromMount
-	origShutdown := shutdownFilesystem
 	origCleanup := cleanupMountPoint
 	origFlush := flushAndInvalidateBlockDevice
 	t.Cleanup(func() {
 		getDeviceNameFromMount = origGet
-		shutdownFilesystem = origShutdown
 		cleanupMountPoint = origCleanup
 		flushAndInvalidateBlockDevice = origFlush
 	})
 	getDeviceNameFromMount = func(_ mount.Interface, _ string) (string, int, error) {
 		return devicePath, 1, devErr
-	}
-	shutdownFilesystem = func(string) error {
-		*events = append(*events, "shutdown")
-		return nil
 	}
 	cleanupMountPoint = func(_ string, _ mount.Interface, _ bool) error {
 		*events = append(*events, "unmount")
@@ -949,7 +870,7 @@ func installUnmountSeams(t *testing.T, devicePath string, devErr, cleanupErr, fl
 }
 
 // TestUnmountAndInvalidateDeviceSequence verifies that unmountAndInvalidateDevice
-// performs shutdown -> unmount -> flush -> delete as expected for various kinds of inputs.
+// performs unmount -> flush -> delete as expected for various kinds of inputs.
 func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 	const staging = "/var/lib/kubelet/plugins/kubernetes.io/csi/pv/globalmount"
 
@@ -981,7 +902,7 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 			if err := unmountAndInvalidateDevice(staging, io, newMounter(t), d.enableSCSIDeviceDeletion); err != nil {
 				t.Fatalf("unmountAndInvalidateDevice returned error: %v", err)
 			}
-			want := []string{"shutdown", "unmount", "flush:/dev/sdzz1", "flush:/dev/sdzz"}
+			want := []string{"unmount", "flush:/dev/sdzz1", "flush:/dev/sdzz"}
 			if !reflect.DeepEqual(events, want) {
 				t.Fatalf("sequence = %v, want %v", events, want)
 			}
@@ -1001,7 +922,7 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 		})
 	}
 
-	t.Run("explicitly disabled device deletion skips shutdown and delete", func(t *testing.T) {
+	t.Run("explicitly disabled device deletion skips delete", func(t *testing.T) {
 		options := &DriverOptions{}
 		if err := options.AddFlags().Parse([]string{"--enable-scsi-device-deletion=false"}); err != nil {
 			t.Fatal(err)
@@ -1033,7 +954,7 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 		if !errors.Is(err, unmountErr) {
 			t.Fatalf("err = %v, want %v", err, unmountErr)
 		}
-		if want := []string{"shutdown", "unmount"}; !reflect.DeepEqual(events, want) {
+		if want := []string{"unmount"}; !reflect.DeepEqual(events, want) {
 			t.Fatalf("sequence = %v, want %v (flush/delete must not run after unmount failure)", events, want)
 		}
 		if len(io.writes) != 0 {
@@ -1041,7 +962,7 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 		}
 	})
 
-	t.Run("nvme device is flushed but never shut down or deleted", func(t *testing.T) {
+	t.Run("nvme device is flushed but never deleted", func(t *testing.T) {
 		var events []string
 		installUnmountSeams(t, "/dev/nvme9n9", nil, nil, nil, &events)
 		io := &recordingIOHandler{}
@@ -1076,10 +997,10 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 		}
 	})
 
-	t.Run("non-sd/non-nvme device is flushed once and never shut down or deleted", func(t *testing.T) {
+	t.Run("non-sd/non-nvme device is flushed once and never deleted", func(t *testing.T) {
 		var events []string
 		// A device-mapper path matches neither sd* nor nvme*, so wholeDiskName is empty: no extra
-		// whole-disk flush target is appended, and the shutdown and SCSI delete are skipped.
+		// whole-disk flush target is appended, and the SCSI delete is skipped.
 		installUnmountSeams(t, "/dev/mapper/test-vol", nil, nil, nil, &events)
 		io := &recordingIOHandler{}
 
@@ -1104,7 +1025,7 @@ func TestUnmountAndInvalidateDeviceSequence(t *testing.T) {
 		}
 		// Flushing is best-effort: both targets are still attempted and, crucially, the delete still
 		// happens -- a failed flush must never block the removal that prevents stale-cache reuse.
-		if want := []string{"shutdown", "unmount", "flush:/dev/sdzz1", "flush:/dev/sdzz"}; !reflect.DeepEqual(events, want) {
+		if want := []string{"unmount", "flush:/dev/sdzz1", "flush:/dev/sdzz"}; !reflect.DeepEqual(events, want) {
 			t.Fatalf("sequence = %v, want %v", events, want)
 		}
 		if len(io.writes) != 1 || io.writes[0].path != "/sys/class/block/sdzz/device/delete" {
