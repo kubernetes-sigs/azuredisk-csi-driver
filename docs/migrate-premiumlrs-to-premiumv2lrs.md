@@ -15,6 +15,8 @@ These scripts automate:
 
 They are intended for controlled batches (not fire‑and‑forget across an entire large cluster without review).
 
+When migration monitoring is enabled, one controller replica holds the driver's migration-monitor Lease in `kube-system` and reports progress and completion. Other replicas can still handle CSI requests and mark PVs for the leader to monitor.
+
 ---
 
 ## 2. Modes Overview

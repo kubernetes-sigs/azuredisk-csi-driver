@@ -402,17 +402,6 @@ func NewDriver(options *DriverOptions) *Driver {
 			driver.eventRecorder = eventRecorder
 			driver.migrationMonitor = NewMigrationProgressMonitor(kubeClient, eventRecorder, driver.diskController)
 
-			// Recover any ongoing migrations after restart
-			go func() {
-				time.Sleep(30 * time.Second) // Wait for controller to fully start
-				// Periodically check every 10 minutes - in worst case kubernetes administrator can add the label to subscribe the events
-				for {
-					if err := driver.recoverMigrationMonitorsFromLabels(context.Background()); err != nil {
-						klog.Errorf("Failed to recover migration monitors: %v", err)
-					}
-					time.Sleep(10 * time.Minute)
-				}
-			}()
 		}
 	}
 
@@ -545,6 +534,9 @@ func (d *Driver) Run(ctx context.Context) error {
 	}
 
 	s := grpc.NewServer(opts...)
+	if d.migrationMonitor != nil {
+		go d.runMigrationMonitorElection(ctx)
+	}
 	csi.RegisterIdentityServer(s, d)
 	csi.RegisterControllerServer(s, d)
 	csi.RegisterNodeServer(s, d)

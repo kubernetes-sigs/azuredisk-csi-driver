@@ -1758,26 +1758,21 @@ func TestCreateVolume_RecoveryLoopStartsMigrationAfterInitialMonitorUnavailable(
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	// Collect events until Started & Completed
-	foundStart, foundCompletion := false, false
+	// Recovery of an already labeled PV must not announce a fresh start.
+	foundCompletion := false
 	timeout := time.After(6 * time.Second)
-	for !(foundStart && foundCompletion) {
+	for !foundCompletion {
 		select {
 		case e := <-eventRecorder.Events:
-			if strings.Contains(e, ReasonSKUMigrationStarted) {
-				foundStart = true
-			}
+			assert.NotContains(t, e, ReasonSKUMigrationStarted)
 			if strings.Contains(e, ReasonSKUMigrationCompleted) {
 				foundCompletion = true
 			}
 		case <-timeout:
-			t.Fatalf("Timed out waiting for migration start/completion (start=%v completion=%v)", foundStart, foundCompletion)
+			t.Fatal("Timed out waiting for recovered migration completion")
 		case <-time.After(30 * time.Millisecond):
 		}
 	}
-
-	assert.True(t, foundStart, "Expected migration start event")
-	assert.True(t, foundCompletion, "Expected migration completion event")
 
 	// Ensure cleanup (task removed)
 	cleanupDeadline = time.Now().Add(1 * time.Second)
