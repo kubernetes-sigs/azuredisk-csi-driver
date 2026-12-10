@@ -31,8 +31,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/leaderelection"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/azuredisk-csi-driver/pkg/azureutils"
@@ -179,6 +182,10 @@ type MigrationTask struct {
 
 // MigrationProgressMonitor monitors disk migration progress
 type MigrationProgressMonitor struct {
+	owner          context.Context // canceled by client-go when the Lease is lost
+	publishCtx     context.Context
+	stopPublishing context.CancelFunc
+	pending        map[string]bool
 	kubeClient     kubernetes.Interface
 	eventRecorder  record.EventRecorder
 	diskController *ManagedDiskController
@@ -188,7 +195,9 @@ type MigrationProgressMonitor struct {
 
 // NewMigrationProgressMonitor creates a new migration progress monitor
 func NewMigrationProgressMonitor(kubeClient kubernetes.Interface, eventRecorder record.EventRecorder, diskController *ManagedDiskController) *MigrationProgressMonitor {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &MigrationProgressMonitor{
+		publishCtx: ctx, stopPublishing: cancel, pending: make(map[string]bool),
 		kubeClient:     kubeClient,
 		eventRecorder:  eventRecorder,
 		diskController: diskController,
@@ -196,14 +205,96 @@ func NewMigrationProgressMonitor(kubeClient kubernetes.Interface, eventRecorder 
 	}
 }
 
+func (d *Driver) runMigrationMonitorElection(ctx context.Context) {
+	m := d.migrationMonitor
+	hostname, err := os.Hostname()
+	if err != nil {
+		klog.Errorf("Cannot start migration monitor election: %v", err)
+		return
+	}
+	lock := &resourcelock.LeaseLock{
+		LeaseMeta:  metav1.ObjectMeta{Name: d.Name + "-migration-monitor", Namespace: metav1.NamespaceSystem},
+		Client:     m.kubeClient.CoordinationV1(),
+		LockConfig: resourcelock.ResourceLockConfig{Identity: hostname + "-" + string(uuid.NewUUID())},
+	}
+	for ctx.Err() == nil {
+		elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
+			Lock: lock, LeaseDuration: 15 * time.Second, RenewDeadline: 10 * time.Second, RetryPeriod: 2 * time.Second,
+			Callbacks: leaderelection.LeaderCallbacks{
+				OnStartedLeading: func(owner context.Context) {
+					m.mutex.Lock()
+					if owner.Err() != nil {
+						m.mutex.Unlock()
+						return
+					}
+					m.owner = owner
+					m.mutex.Unlock()
+					wait.UntilWithContext(owner, func(ctx context.Context) {
+						if err := d.recoverMigrationMonitorsFromLabels(ctx); err != nil && ctx.Err() == nil {
+							klog.Errorf("Failed to recover migration monitors: %v", err)
+						}
+					}, migrationCheckInterval)
+				},
+				OnStoppedLeading: func() { klog.V(2).Infof("Migration monitor %s stopped leading", lock.Identity()) },
+			},
+		})
+		if err != nil {
+			klog.Errorf("Invalid migration monitor election configuration: %v", err)
+			return
+		}
+		elector.Run(ctx)
+	}
+}
+
 // StartMigrationMonitoring starts monitoring a disk migration with progress updates
 func (m *MigrationProgressMonitor) StartMigrationMonitoring(ctx context.Context, isProvisioningFlow bool, diskURI, pvName string, fromSKU string, toSKU armcompute.DiskStorageAccountTypes, volumeSize int64) error {
+	return m.startMigrationMonitoring(ctx, isProvisioningFlow, false, diskURI, pvName, fromSKU, toSKU, volumeSize)
+}
+
+func (m *MigrationProgressMonitor) startMigrationMonitoring(ctx context.Context, isProvisioningFlow, recovery bool, diskURI, pvName string, fromSKU string, toSKU armcompute.DiskStorageAccountTypes, volumeSize int64) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	if recovery && (ctx.Err() != nil || m.owner == nil || m.owner.Err() != nil) {
+		return nil
+	}
 
 	// Check if already monitoring this disk
-	if _, exists := m.activeTasks[diskURI]; exists {
+	if _, exists := m.activeTasks[diskURI]; exists || m.pending[diskURI] {
 		klog.V(2).Infof("Migration monitoring already active for disk %s", diskURI)
+		return nil
+	}
+
+	if m.owner == nil || m.owner.Err() != nil {
+		// Publish work for the leader, even when provisioning precedes PV creation.
+		publish := func(ctx context.Context) error {
+			pv, existed, err := m.addMigrationLabelIfNotExists(ctx, pvName, fromSKU, toSKU)
+			if err != nil || existed || pv.Spec.ClaimRef == nil {
+				return err
+			}
+			task := &MigrationTask{Context: ctx, PVCName: pv.Spec.ClaimRef.Name, PVCNamespace: pv.Spec.ClaimRef.Namespace}
+			return m.emitMigrationEvent(task, corev1.EventTypeNormal, ReasonSKUMigrationStarted,
+				fmt.Sprintf("Started monitoring SKU migration from %s to %s for volume %s (timeout: %v)", fromSKU, toSKU, pvName, getMigrationTimeout(volumeSize)))
+		}
+		err := publish(ctx)
+		if err == nil || !isProvisioningFlow {
+			return err
+		}
+		m.pending[diskURI] = true
+		go func() {
+			err := wait.PollUntilContextTimeout(m.publishCtx, migrationCheckInterval, maxMigrationTimeout, true, func(ctx context.Context) (bool, error) {
+				err := publish(ctx)
+				if err != nil {
+					klog.V(2).Infof("Retrying migration label for PV %s: %v", pvName, err)
+				}
+				return err == nil, nil
+			})
+			m.mutex.Lock()
+			defer m.mutex.Unlock()
+			delete(m.pending, diskURI)
+			if err != nil && m.publishCtx.Err() == nil {
+				klog.Errorf("Failed to publish migration for PV %s: %v", pvName, err)
+			}
+		}()
 		return nil
 	}
 
@@ -214,6 +305,9 @@ func (m *MigrationProgressMonitor) StartMigrationMonitoring(ctx context.Context,
 		pv, err := m.kubeClient.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
 		if err != nil {
 			return fmt.Errorf("failed to get PV %s: %v", pvName, err)
+		}
+		if recovery && pv.Labels[LabelMigrationInProgress] != "true" {
+			return nil // The previous worker completed after the recovery scan listed this PV.
 		}
 
 		// Check if PV has a claim reference
@@ -230,7 +324,7 @@ func (m *MigrationProgressMonitor) StartMigrationMonitoring(ctx context.Context,
 	migrationTimeout := getMigrationTimeout(volumeSize)
 
 	// Create task context with calculated timeout
-	taskCtx, cancelFunc := context.WithTimeout(context.Background(), migrationTimeout)
+	taskCtx, cancelFunc := context.WithCancel(m.owner)
 
 	task := &MigrationTask{
 		DiskURI:              diskURI,
@@ -254,7 +348,11 @@ func (m *MigrationProgressMonitor) StartMigrationMonitoring(ctx context.Context,
 	m.activeTasks[diskURI] = task
 
 	// Add label to PV to track migration state and check if it was already present
-	labelExisted, err := m.addMigrationLabelIfNotExists(ctx, pvName, fromSKU, toSKU)
+	labelExisted := recovery
+	var err error
+	if !recovery {
+		_, labelExisted, err = m.addMigrationLabelIfNotExists(ctx, pvName, fromSKU, toSKU)
+	}
 	if err != nil {
 		klog.Warningf("Failed to add migration label to PV %s: %v", pvName, err)
 	} else {
@@ -289,8 +387,8 @@ func (m *MigrationProgressMonitor) monitorMigrationProgress(task *MigrationTask)
 	}
 
 	// Poll condition function
-	pollCondition := func(_ context.Context) (bool, error) {
-		if task.Cancelled.Load() {
+	pollCondition := func(ctx context.Context) (bool, error) {
+		if task.Cancelled.Load() || task.Context.Err() != nil {
 			klog.Infof("Migration monitoring for disk %s cancelled", task.DiskURI)
 			return true, nil // Stop polling if cancelled
 		}
@@ -306,7 +404,7 @@ func (m *MigrationProgressMonitor) monitorMigrationProgress(task *MigrationTask)
 		// when a volume is created from a snapshot, the PV will be created by external provisioner
 		// & so we could not have added the label from StartMigrationMonitoring(), so we will try here
 		if !task.PVLabeled {
-			_, err := m.addMigrationLabelIfNotExists(task.Context, task.PVName, task.FromSKU, task.ToSKU)
+			_, _, err := m.addMigrationLabelIfNotExists(task.Context, task.PVName, task.FromSKU, task.ToSKU)
 			if err != nil {
 				klog.Warningf("Failed to add migration label to PV %s: %v", task.PVName, err)
 			} else {
@@ -335,13 +433,13 @@ func (m *MigrationProgressMonitor) monitorMigrationProgress(task *MigrationTask)
 		}
 
 		// Check migration progress
-		completed, err := m.checkMigrationProgress(task)
+		completed, err := m.checkMigrationProgress(ctx, task)
 		if err != nil {
 			klog.Warningf("Progress check error for disk %s (will retry): %v", task.DiskURI, err)
 			return false, nil // Continue polling on transient errors
 		}
 
-		if completed {
+		if completed && task.Context.Err() == nil {
 			// Migration completed successfully
 			if err := m.emitMigrationEvent(task, corev1.EventTypeNormal, ReasonSKUMigrationCompleted,
 				fmt.Sprintf("Successfully completed SKU migration from %s to %s for volume %s (duration: %v)",
@@ -366,8 +464,7 @@ func (m *MigrationProgressMonitor) monitorMigrationProgress(task *MigrationTask)
 	// Handle different timeout/error scenarios
 	if pollErr != nil {
 		// Check if this is the initial migration timeout (not max timeout)
-		if (pollErr == context.DeadlineExceeded ||
-			task.Context.Err() == context.DeadlineExceeded) && !task.Timedout {
+		if pollErr == context.DeadlineExceeded && task.Context.Err() == nil {
 			// Initial migration timeout exceeded, but continue monitoring until max timeout
 			_ = m.emitMigrationEvent(task, corev1.EventTypeWarning, ReasonSKUMigrationTimeout,
 				fmt.Sprintf("Migration taking too long (running %v hours) for volume %s", task.MigrationTimeout.Hours(), task.PVName))
@@ -379,17 +476,8 @@ func (m *MigrationProgressMonitor) monitorMigrationProgress(task *MigrationTask)
 			// Continue monitoring until max timeout with buffer of 5 minutes to ensure the task is not prematurely cancelled
 			remaining := maxMigrationTimeout - time.Since(task.StartTime) + (migrationCheckInterval * 5)
 			if remaining > (migrationCheckInterval * 5) {
-				// Create extended context and continue polling
-				extendedCtx, extendedCancel := context.WithTimeout(context.Background(), remaining)
-				defer extendedCancel()
-
-				task.mutex.Lock()
-				task.Context = extendedCtx
-				task.CancelFunc = extendedCancel
-				task.mutex.Unlock()
-
 				// Continue polling with extended timeout
-				extendedPollErr := wait.PollUntilContextTimeout(extendedCtx, migrationCheckInterval, remaining, true, pollCondition)
+				extendedPollErr := wait.PollUntilContextTimeout(task.Context, migrationCheckInterval, remaining, true, pollCondition)
 				if extendedPollErr != nil {
 					if wait.Interrupted(extendedPollErr) {
 						klog.Infof("Extended migration monitoring for disk %s cancelled", task.DiskURI)
@@ -411,9 +499,9 @@ func (m *MigrationProgressMonitor) monitorMigrationProgress(task *MigrationTask)
 }
 
 // checkMigrationProgress checks the current progress of a disk migration
-func (m *MigrationProgressMonitor) checkMigrationProgress(task *MigrationTask) (bool, error) {
+func (m *MigrationProgressMonitor) checkMigrationProgress(ctx context.Context, task *MigrationTask) (bool, error) {
 	// Get current disk state
-	disk, err := m.diskController.GetDiskByURI(task.Context, task.DiskURI)
+	disk, err := m.diskController.GetDiskByURI(ctx, task.DiskURI)
 	if err != nil {
 		return false, fmt.Errorf("failed to get disk %s: %v", task.DiskURI, err)
 	}
@@ -473,6 +561,9 @@ func (m *MigrationProgressMonitor) emitMigrationEvent(task *MigrationTask, event
 	}
 
 	// Emit event on the PersistentVolumeClaim
+	if err := task.Context.Err(); err != nil {
+		return err
+	}
 	m.eventRecorder.Event(pvc, eventType, reason, message)
 	klog.V(4).Infof("Emitted event for PVC %s/%s: %s - %s", task.PVCNamespace, task.PVCName, reason, message)
 	return nil
@@ -480,17 +571,17 @@ func (m *MigrationProgressMonitor) emitMigrationEvent(task *MigrationTask, event
 
 // addMigrationLabelIfNotExists adds migration label to the PersistentVolume if it doesn't already exist
 // Returns true if label already existed, false if it was newly added
-func (m *MigrationProgressMonitor) addMigrationLabelIfNotExists(ctx context.Context, pvName string, fromSKU string, toSKU armcompute.DiskStorageAccountTypes) (bool, error) {
+func (m *MigrationProgressMonitor) addMigrationLabelIfNotExists(ctx context.Context, pvName string, fromSKU string, toSKU armcompute.DiskStorageAccountTypes) (*corev1.PersistentVolume, bool, error) {
 	pv, err := m.kubeClient.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 
 	// Check if migration label already exists
 	if pv.Labels != nil {
 		if value, exists := pv.Labels[LabelMigrationInProgress]; exists && value == "true" {
 			klog.V(2).Infof("Migration label already exists for PV %s (%s -> %s)", pvName, fromSKU, toSKU)
-			return true, nil
+			return pv, true, nil
 		}
 	}
 
@@ -502,7 +593,7 @@ func (m *MigrationProgressMonitor) addMigrationLabelIfNotExists(ctx context.Cont
 	pv.Labels[LabelMigrationInProgress] = "true"
 
 	_, err = m.kubeClient.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
-	return false, err
+	return pv, false, err
 }
 
 // removeMigrationLabel removes migration label from the PersistentVolume
@@ -562,6 +653,7 @@ func (m *MigrationProgressMonitor) IsMigrationActive(diskURI string) bool {
 
 // Stop stops all active migration monitoring tasks
 func (m *MigrationProgressMonitor) Stop() {
+	m.stopPublishing()
 	func() {
 		m.mutex.RLock()
 		tasks := m.activeTasks
@@ -588,7 +680,7 @@ func (m *MigrationProgressMonitor) Stop() {
 			return true, nil // This WILL stop the polling
 		}
 		m.mutex.RLock()
-		tasksRemaining := len(m.activeTasks)
+		tasksRemaining := len(m.activeTasks) + len(m.pending)
 		m.mutex.RUnlock()
 
 		if tasksRemaining == 0 {
@@ -660,7 +752,7 @@ func (d *Driver) recoverMigrationMonitorsFromLabels(ctx context.Context) error {
 			storageQty := &storageQtyVal
 			volumeSizeInBytes := storageQty.Value()
 
-			if err := d.migrationMonitor.StartMigrationMonitoring(ctx, false, diskURI, pv.Name, fromSKU, toSKU, volumeSizeInBytes); err != nil {
+			if err := d.migrationMonitor.startMigrationMonitoring(ctx, false, true, diskURI, pv.Name, fromSKU, toSKU, volumeSizeInBytes); err != nil {
 				klog.Errorf("Failed to recover migration for PV %s: %v", pv.Name, err)
 			} else {
 				recoveredCount++
