@@ -100,12 +100,19 @@ func TestMigrationMonitorSingleOwner(t *testing.T) {
 		return done, nil // stale completion after leadership loss
 	})
 	require.NoError(t, b.migrationMonitor.StartMigrationMonitoring(ctx, true, diskID, pv.Name, "Standard_ZRS", armcompute.DiskStorageAccountTypesPremiumV2LRS, 1))
+	marked, err := client.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	start, err := time.Parse(time.RFC3339Nano, marked.Annotations[migrationStartedAt])
+	require.NoError(t, err)
+	require.Equal(t, "Standard_ZRS", marked.Annotations[migrationSourceSKU])
+	require.Equal(t, "PremiumV2_LRS", marked.Annotations[migrationTargetSKU])
 	require.NoError(t, a.recoverMigrationMonitorsFromLabels(ctx))
 	select {
 	case <-read:
 	case <-time.After(time.Second):
 		t.Fatal("leader did not poll")
 	}
+	require.True(t, a.migrationMonitor.GetActiveMigrations()[diskID].StartTime.Equal(start))
 	require.NoError(t, b.migrationMonitor.StartMigrationMonitoring(ctx, false, diskID, pv.Name, "Standard_ZRS", armcompute.DiskStorageAccountTypesPremiumV2LRS, 1))
 	require.False(t, b.migrationMonitor.IsMigrationActive(diskID))
 	second.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(done, nil).Times(1)
@@ -117,7 +124,14 @@ func TestMigrationMonitorSingleOwner(t *testing.T) {
 	}, 30*time.Second, 50*time.Millisecond)
 	require.Len(t, rec.Events, 2)
 	require.Contains(t, <-rec.Events, ReasonSKUMigrationStarted)
-	require.Contains(t, <-rec.Events, ReasonSKUMigrationCompleted)
+	completion := <-rec.Events
+	require.Contains(t, completion, ReasonSKUMigrationCompleted)
+	require.Contains(t, completion, "Standard_ZRS to PremiumV2_LRS")
+	marked, err = client.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	for _, key := range []string{migrationStartedAt, migrationSourceSKU, migrationTargetSKU} {
+		require.NotContains(t, marked.Annotations, key)
+	}
 }
 
 func TestNewMigrationProgressMonitor(t *testing.T) {
@@ -997,7 +1011,7 @@ func TestAddMigrationLabelIfNotExists(t *testing.T) {
 	ctx := context.Background()
 	_, existed, err := monitor.addMigrationLabelIfNotExists(ctx, "test-pv",
 		string(armcompute.DiskStorageAccountTypesPremiumLRS),
-		armcompute.DiskStorageAccountTypesPremiumV2LRS)
+		armcompute.DiskStorageAccountTypesPremiumV2LRS, time.Now())
 
 	assert.False(t, existed)
 	assert.NoError(t, err)

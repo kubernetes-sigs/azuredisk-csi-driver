@@ -52,6 +52,9 @@ const (
 
 	// Label for migration status on PVC
 	LabelMigrationInProgress = "disk.csi.azure.com/migration-in-progress"
+	migrationSourceSKU       = "disk.csi.azure.com/migration-source-sku"
+	migrationTargetSKU       = "disk.csi.azure.com/migration-target-sku"
+	migrationStartedAt       = "disk.csi.azure.com/migration-started-at"
 
 	// Volume size thresholds (in bytes)
 	volumeSize2TB  = 2 * 1024 * 1024 * 1024 * 1024  // 2TB
@@ -264,10 +267,11 @@ func (m *MigrationProgressMonitor) startMigrationMonitoring(ctx context.Context,
 		return nil
 	}
 
+	start := time.Now()
 	if m.owner == nil || m.owner.Err() != nil {
 		// Publish work for the leader, even when provisioning precedes PV creation.
 		publish := func(ctx context.Context) error {
-			pv, existed, err := m.addMigrationLabelIfNotExists(ctx, pvName, fromSKU, toSKU)
+			pv, existed, err := m.addMigrationLabelIfNotExists(ctx, pvName, fromSKU, toSKU, start)
 			if err != nil || existed || pv.Spec.ClaimRef == nil {
 				return err
 			}
@@ -299,6 +303,7 @@ func (m *MigrationProgressMonitor) startMigrationMonitoring(ctx context.Context,
 	}
 
 	var pvcName, pvcNamespace string
+	var labeledPV *corev1.PersistentVolume
 
 	if !isProvisioningFlow && pvName != "" {
 		// Get PV to find associated PVC
@@ -308,6 +313,9 @@ func (m *MigrationProgressMonitor) startMigrationMonitoring(ctx context.Context,
 		}
 		if recovery && pv.Labels[LabelMigrationInProgress] != "true" {
 			return nil // The previous worker completed after the recovery scan listed this PV.
+		}
+		if recovery {
+			labeledPV = pv
 		}
 
 		// Check if PV has a claim reference
@@ -333,7 +341,7 @@ func (m *MigrationProgressMonitor) startMigrationMonitoring(ctx context.Context,
 		PVCNamespace:         pvcNamespace,
 		FromSKU:              fromSKU,
 		ToSKU:                toSKU,
-		StartTime:            time.Now(),
+		StartTime:            start,
 		LastReportedProgress: 0,
 		Context:              taskCtx,
 		CancelFunc:           cancelFunc,
@@ -351,11 +359,14 @@ func (m *MigrationProgressMonitor) startMigrationMonitoring(ctx context.Context,
 	labelExisted := recovery
 	var err error
 	if !recovery {
-		_, labelExisted, err = m.addMigrationLabelIfNotExists(ctx, pvName, fromSKU, toSKU)
+		labeledPV, labelExisted, err = m.addMigrationLabelIfNotExists(ctx, pvName, fromSKU, toSKU, start)
 	}
 	if err != nil {
 		klog.Warningf("Failed to add migration label to PV %s: %v", pvName, err)
 	} else {
+		if labelExisted {
+			task.restoreMigrationMetadata(labeledPV)
+		}
 		task.PVLabeled = true
 	}
 
@@ -404,11 +415,14 @@ func (m *MigrationProgressMonitor) monitorMigrationProgress(task *MigrationTask)
 		// when a volume is created from a snapshot, the PV will be created by external provisioner
 		// & so we could not have added the label from StartMigrationMonitoring(), so we will try here
 		if !task.PVLabeled {
-			_, _, err := m.addMigrationLabelIfNotExists(task.Context, task.PVName, task.FromSKU, task.ToSKU)
+			pv, existed, err := m.addMigrationLabelIfNotExists(task.Context, task.PVName, task.FromSKU, task.ToSKU, task.StartTime)
 			if err != nil {
 				klog.Warningf("Failed to add migration label to PV %s: %v", task.PVName, err)
 			} else {
 				task.mutex.Lock()
+				if existed {
+					task.restoreMigrationMetadata(pv)
+				}
 				task.PVLabeled = true
 				task.mutex.Unlock()
 			}
@@ -459,7 +473,7 @@ func (m *MigrationProgressMonitor) monitorMigrationProgress(task *MigrationTask)
 	}
 
 	// Start polling with the migration timeout
-	pollErr := wait.PollUntilContextTimeout(task.Context, migrationCheckInterval, task.MigrationTimeout, true, pollCondition)
+	pollErr := wait.PollUntilContextTimeout(task.Context, migrationCheckInterval, time.Until(task.StartTime.Add(task.MigrationTimeout)), true, pollCondition)
 
 	// Handle different timeout/error scenarios
 	if pollErr != nil {
@@ -571,7 +585,7 @@ func (m *MigrationProgressMonitor) emitMigrationEvent(task *MigrationTask, event
 
 // addMigrationLabelIfNotExists adds migration label to the PersistentVolume if it doesn't already exist
 // Returns true if label already existed, false if it was newly added
-func (m *MigrationProgressMonitor) addMigrationLabelIfNotExists(ctx context.Context, pvName string, fromSKU string, toSKU armcompute.DiskStorageAccountTypes) (*corev1.PersistentVolume, bool, error) {
+func (m *MigrationProgressMonitor) addMigrationLabelIfNotExists(ctx context.Context, pvName string, fromSKU string, toSKU armcompute.DiskStorageAccountTypes, start time.Time) (*corev1.PersistentVolume, bool, error) {
 	pv, err := m.kubeClient.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
 	if err != nil {
 		return nil, false, err
@@ -591,9 +605,32 @@ func (m *MigrationProgressMonitor) addMigrationLabelIfNotExists(ctx context.Cont
 	}
 
 	pv.Labels[LabelMigrationInProgress] = "true"
+	if pv.Annotations == nil {
+		pv.Annotations = make(map[string]string)
+	}
+	pv.Annotations[migrationSourceSKU] = fromSKU
+	pv.Annotations[migrationTargetSKU] = string(toSKU)
+	pv.Annotations[migrationStartedAt] = start.UTC().Format(time.RFC3339Nano)
 
 	_, err = m.kubeClient.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
 	return pv, false, err
+}
+
+func (task *MigrationTask) restoreMigrationMetadata(pv *corev1.PersistentVolume) {
+	// Older or manually labeled PVs have no annotations; keep their existing defaults.
+	if source := pv.Annotations[migrationSourceSKU]; source != "" {
+		task.FromSKU = source
+	}
+	if target := pv.Annotations[migrationTargetSKU]; target != "" {
+		task.ToSKU = armcompute.DiskStorageAccountTypes(target)
+	}
+	if value := pv.Annotations[migrationStartedAt]; value != "" {
+		if start, err := time.Parse(time.RFC3339Nano, value); err == nil {
+			task.StartTime = start
+		} else {
+			klog.Warningf("Ignoring invalid migration start time on PV %s: %v", pv.Name, err)
+		}
+	}
 }
 
 // removeMigrationLabel removes migration label from the PersistentVolume
@@ -604,6 +641,9 @@ func (m *MigrationProgressMonitor) removeMigrationLabel(ctx context.Context, pvN
 	}
 
 	delete(pv.Labels, LabelMigrationInProgress)
+	delete(pv.Annotations, migrationSourceSKU)
+	delete(pv.Annotations, migrationTargetSKU)
+	delete(pv.Annotations, migrationStartedAt)
 
 	_, err = m.kubeClient.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
 	return err
@@ -728,11 +768,12 @@ func (d *Driver) recoverMigrationMonitorsFromLabels(ctx context.Context) error {
 		if pv.Spec.CSI != nil && pv.Spec.CSI.Driver == d.Name {
 			diskURI := pv.Spec.CSI.VolumeHandle
 
-			// For recovery, we need to determine fromSKU and toSKU from the disk properties
 			klog.V(3).Infof("Recovering migration monitor for PV: %s", pv.Name)
 
-			// For now, we'll use placeholders - when more SKUs involve for migration, need to get this from disk properties
-			fromSKU := string(armcompute.DiskStorageAccountTypesPremiumLRS) // we may incorrectly say PremiumLRS instead of StandardZRS, lets keep it simple for now
+			fromSKU := pv.Annotations[migrationSourceSKU]
+			if fromSKU == "" {
+				fromSKU = string(armcompute.DiskStorageAccountTypesPremiumLRS)
+			}
 			toSKU := armcompute.DiskStorageAccountTypesPremiumV2LRS
 
 			if pv.Spec.CSI.VolumeAttributes != nil {
