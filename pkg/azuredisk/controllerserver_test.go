@@ -1403,7 +1403,10 @@ func TestCreateVolume_SnapshotPremiumLRS_ToPremiumV2_EmitsMigrationEvents(t *tes
 		Spec:       v1.PersistentVolumeClaimSpec{VolumeName: pvName},
 	}
 
-	pvMock.EXPECT().Get(gomock.Any(), pvName, gomock.Any()).Return(pvObj.DeepCopy(), nil).AnyTimes()
+	pvMock.EXPECT().Get(gomock.Any(), pvName, gomock.Any()).DoAndReturn(
+		func(context.Context, string, metav1.GetOptions) (*v1.PersistentVolume, error) {
+			return pvObj.DeepCopy(), nil
+		}).AnyTimes()
 	// Expect label update once (may be more; allow AnyTimes)
 	pvMock.EXPECT().Update(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, in *v1.PersistentVolume, _ metav1.UpdateOptions) (*v1.PersistentVolume, error) {
@@ -1506,8 +1509,11 @@ func TestCreateVolume_SnapshotPremiumLRS_ToPremiumV2_EmitsMigrationEvents(t *tes
 		},
 	}
 
-	_, err := d.CreateVolume(context.Background(), req)
-	assert.NoError(t, err)
+	resp, err := d.CreateVolume(context.Background(), req)
+	require.NoError(t, err)
+	pvObj.Spec.CSI = &v1.CSIPersistentVolumeSource{Driver: d.(*fakeDriver).Name, VolumeHandle: resp.Volume.VolumeId, VolumeAttributes: resp.Volume.VolumeContext}
+	require.Equal(t, string(srcSKU), pvObj.Spec.CSI.VolumeAttributes[migrationSourceSKU])
+	d.(*fakeDriver).recoverMigrationPV(context.Background(), pvObj)
 
 	// Wait for monitor to emit events
 	time.Sleep(500 * time.Millisecond)
@@ -1660,9 +1666,9 @@ func TestCreateVolume_RecoveryLoopStartsMigrationAfterInitialMonitorUnavailable(
 		},
 	}
 
-	_, err := d.CreateVolume(context.Background(), req)
-	assert.NoError(t, err, "CreateVolume should succeed")
-	assert.True(t, d.GetMigrationMonitor().IsMigrationActive(diskURI), "Migration for volume %s should be active", diskURI)
+	resp, err := d.CreateVolume(context.Background(), req)
+	require.NoError(t, err)
+	require.False(t, d.GetMigrationMonitor().IsMigrationActive(diskURI), "monitoring waits for the PV")
 
 	// Simulate restart
 	d.GetMigrationMonitor().Stop()
@@ -1682,7 +1688,7 @@ func TestCreateVolume_RecoveryLoopStartsMigrationAfterInitialMonitorUnavailable(
 	eventRecorder := record.NewFakeRecorder(100)
 	d.SetMigrationMonitor(NewMigrationProgressMonitor(d.getCloud().KubeClient, eventRecorder, d.GetDiskController()))
 
-	// Prepare labeled PV/PVC for recovery
+	// The provisioner creates an unlabeled PV from the successful response.
 	coreMock := d.getCloud().KubeClient.CoreV1().(*mockcorev1.MockInterface)
 	pvIf := d.getCloud().KubeClient.CoreV1().PersistentVolumes().(*mockpersistentvolume.MockInterface)
 	pvcIf := mockpersistentvolumeclaim.NewMockPersistentVolumeClaimInterface(ctrl)
@@ -1694,9 +1700,6 @@ func TestCreateVolume_RecoveryLoopStartsMigrationAfterInitialMonitorUnavailable(
 	pv := &v1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: volName,
-			Labels: map[string]string{
-				LabelMigrationInProgress: "true",
-			},
 		},
 		Spec: v1.PersistentVolumeSpec{
 			Capacity: v1.ResourceList{
@@ -1705,12 +1708,9 @@ func TestCreateVolume_RecoveryLoopStartsMigrationAfterInitialMonitorUnavailable(
 			ClaimRef: &v1.ObjectReference{Name: pvcName, Namespace: ns},
 			PersistentVolumeSource: v1.PersistentVolumeSource{
 				CSI: &v1.CSIPersistentVolumeSource{
-					Driver:       "disk.csi.azure.com",
-					VolumeHandle: diskURI,
-					VolumeAttributes: map[string]string{
-						"storageAccountType": string(armcompute.DiskStorageAccountTypesPremiumV2LRS),
-						"skuName":            string(armcompute.DiskStorageAccountTypesPremiumV2LRS),
-					},
+					Driver:           "disk.csi.azure.com",
+					VolumeHandle:     diskURI,
+					VolumeAttributes: resp.Volume.VolumeContext,
 				},
 			},
 		},
@@ -1731,40 +1731,19 @@ func TestCreateVolume_RecoveryLoopStartsMigrationAfterInitialMonitorUnavailable(
 	pvcIf.EXPECT().Get(gomock.Any(), pvc.Name, gomock.Any()).
 		Return(pvc.DeepCopy(), nil).AnyTimes()
 
-	// Accelerated recovery loop (instead of 30s + 10m)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				_ = d.RecoverMigrationMonitor(context.Background())
-				time.Sleep(40 * time.Millisecond)
-			}
-		}
-	}()
+	require.NoError(t, d.RecoverMigrationMonitor(context.Background()))
 
-	// Wait for migration activation
-	activateDeadline := time.Now().Add(2 * time.Second)
-	for {
-		if d.GetMigrationMonitor().IsMigrationActive(diskURI) {
-			break
-		}
-		if time.Now().After(activateDeadline) {
-			t.Fatalf("Migration did not activate via recovery")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-
-	// Recovery of an already labeled PV must not announce a fresh start.
+	// This is the first admission of the restore, not a resumption of a labeled PV.
+	foundStart := false
 	foundCompletion := false
 	timeout := time.After(6 * time.Second)
 	for !foundCompletion {
 		select {
 		case e := <-eventRecorder.Events:
-			assert.NotContains(t, e, ReasonSKUMigrationStarted)
+			if strings.Contains(e, ReasonSKUMigrationStarted) {
+				require.False(t, foundStart, "duplicate start")
+				foundStart = true
+			}
 			if strings.Contains(e, ReasonSKUMigrationCompleted) {
 				foundCompletion = true
 			}
@@ -1774,6 +1753,7 @@ func TestCreateVolume_RecoveryLoopStartsMigrationAfterInitialMonitorUnavailable(
 		}
 	}
 
+	require.True(t, foundStart)
 	// Ensure cleanup (task removed)
 	cleanupDeadline = time.Now().Add(1 * time.Second)
 	for {

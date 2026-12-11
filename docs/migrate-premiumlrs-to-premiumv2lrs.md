@@ -17,7 +17,10 @@ They are intended for controlled batches (not fire‑and‑forget across an enti
 
 When migration monitoring is enabled, one controller replica holds the driver's migration-monitor Lease in `kube-system` and reports progress and completion. Other replicas can still handle CSI requests and mark PVs for the leader to monitor.
 The leader watches for newly marked PVs so requests handled by another replica do not wait for a scan. It also scans on Lease acquisition and every 10 minutes as a fallback. Active monitors continue polling Azure for progress every minute.
+For a restore or clone into Premium SSD v2, the provisioner copies the source SKU and start time from the driver's response into the new PV. The leader watches all PVs, so it can start polling when the PV appears even if the request pod has exited. A persistent annotation records that the restore was picked up so later scans do not restart it after completion.
+If a non-leader encounters a temporary Kubernetes error marking an existing PV after a SKU change, it retries the marker write, not the Azure disk modification.
 Newly marked PVs store the source SKU, target SKU, and original monitoring start time in annotations until completion. A replacement leader uses these values instead of restarting the elapsed time. Older label-only PVs retain the previous recovery defaults.
+If a PV is deleted and its name is reused, the old monitor leaves the replacement PV's migration marker intact. Cleanup checks both the Kubernetes PV UID and the Azure disk ID.
 
 ---
 
