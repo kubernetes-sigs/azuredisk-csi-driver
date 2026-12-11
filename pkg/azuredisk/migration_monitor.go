@@ -236,7 +236,7 @@ func (d *Driver) runMigrationMonitorElection(ctx context.Context) {
 						if err := d.recoverMigrationMonitorsFromLabels(ctx); err != nil && ctx.Err() == nil {
 							klog.Errorf("Failed to recover migration monitors: %v", err)
 						}
-					}, migrationCheckInterval)
+					}, 10*time.Minute)
 				},
 				OnStoppedLeading: func() { klog.V(2).Infof("Migration monitor %s stopped leading", lock.Identity()) },
 			},

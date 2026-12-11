@@ -16,6 +16,7 @@ These scripts automate:
 They are intended for controlled batches (not fire‑and‑forget across an entire large cluster without review).
 
 When migration monitoring is enabled, one controller replica holds the driver's migration-monitor Lease in `kube-system` and reports progress and completion. Other replicas can still handle CSI requests and mark PVs for the leader to monitor.
+The leader scans marked PVs when it acquires the Lease and every 10 minutes thereafter. Active monitors continue polling Azure for progress every minute.
 Newly marked PVs store the source SKU, target SKU, and original monitoring start time in annotations until completion. A replacement leader uses these values instead of restarting the elapsed time. Older label-only PVs retain the previous recovery defaults.
 
 ---
