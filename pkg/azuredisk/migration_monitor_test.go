@@ -36,8 +36,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -67,6 +69,16 @@ func TestMigrationMonitorSingleOwner(t *testing.T) {
 		}},
 	}}
 	client := fake.NewClientset(pv, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default"}})
+	// Publish only after the watch is installed, so initial recovery cannot mask a missed event.
+	watching := make(chan struct{}, 1)
+	client.PrependWatchReactor("persistentvolumes", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		w, err := client.Tracker().Watch(action.GetResource(), action.GetNamespace())
+		select {
+		case watching <- struct{}{}:
+		default:
+		}
+		return true, w, err
+	})
 	rec := record.NewFakeRecorder(10)
 	replica := func() (*Driver, *mock_diskclient.MockInterface, context.CancelFunc) {
 		fixture := getFakeDriverWithKubeClientForMigration(ctrl).(*fakeDriver)
@@ -91,6 +103,11 @@ func TestMigrationMonitorSingleOwner(t *testing.T) {
 		return a.migrationMonitor.owner != nil
 	}, time.Second, time.Millisecond)
 	b, second, _ := replica()
+	select {
+	case <-watching:
+	case <-time.After(3 * time.Second):
+		t.Fatal("leader did not start watching PVs")
+	}
 	ctx := context.Background()
 	done := &armcompute.Disk{Properties: &armcompute.DiskProperties{CompletionPercent: ptr.To(float32(100))}}
 	read := make(chan struct{})
@@ -106,12 +123,12 @@ func TestMigrationMonitorSingleOwner(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Standard_ZRS", marked.Annotations[migrationSourceSKU])
 	require.Equal(t, "PremiumV2_LRS", marked.Annotations[migrationTargetSKU])
-	require.NoError(t, a.recoverMigrationMonitorsFromLabels(ctx))
 	select {
 	case <-read:
 	case <-time.After(time.Second):
-		t.Fatal("leader did not poll")
+		t.Fatal("leader did not poll newly marked PV without a rescan")
 	}
+	require.NoError(t, a.recoverMigrationMonitorsFromLabels(ctx)) // must not start a second poller
 	require.True(t, a.migrationMonitor.GetActiveMigrations()[diskID].StartTime.Equal(start))
 	require.NoError(t, b.migrationMonitor.StartMigrationMonitoring(ctx, false, diskID, pv.Name, "Standard_ZRS", armcompute.DiskStorageAccountTypesPremiumV2LRS, 1))
 	require.False(t, b.migrationMonitor.IsMigrationActive(diskID))

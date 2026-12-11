@@ -33,7 +33,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
+	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/tools/record"
@@ -232,6 +234,7 @@ func (d *Driver) runMigrationMonitorElection(ctx context.Context) {
 					}
 					m.owner = owner
 					m.mutex.Unlock()
+					go d.watchMigrationPVs(owner)
 					wait.UntilWithContext(owner, func(ctx context.Context) {
 						if err := d.recoverMigrationMonitorsFromLabels(ctx); err != nil && ctx.Err() == nil {
 							klog.Errorf("Failed to recover migration monitors: %v", err)
@@ -745,9 +748,28 @@ func (m *MigrationProgressMonitor) Stop() {
 	klog.V(2).Infof("Stopped all active migration monitoring tasks")
 }
 
-// Recovery function using labels
+func (d *Driver) watchMigrationPVs(ctx context.Context) {
+	informer := coreinformers.NewFilteredPersistentVolumeInformer(d.cloud.KubeClient, 0, nil, func(opts *metav1.ListOptions) {
+		opts.LabelSelector = LabelMigrationInProgress + "=true"
+	})
+	observe := func(obj interface{}) {
+		pv := obj.(*corev1.PersistentVolume)
+		if pv.Labels[LabelMigrationInProgress] == "true" {
+			d.recoverMigrationPV(ctx, pv)
+		}
+	}
+	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    observe,
+		UpdateFunc: func(_, obj interface{}) { observe(obj) },
+	})
+	if err != nil {
+		klog.Errorf("Cannot watch migration PVs: %v", err)
+		return
+	}
+	informer.RunWithContext(ctx)
+}
+
 func (d *Driver) recoverMigrationMonitorsFromLabels(ctx context.Context) error {
-	// List PVCs with migration label
 	labelSelector := fmt.Sprintf("%s=true", LabelMigrationInProgress)
 	pvList, err := d.cloud.KubeClient.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{
 		LabelSelector: labelSelector,
@@ -756,53 +778,50 @@ func (d *Driver) recoverMigrationMonitorsFromLabels(ctx context.Context) error {
 		return err
 	}
 
-	recoveredCount := 0
-	for _, pv := range pvList.Items {
-		// Get the associated PVC
-		if pv.Spec.ClaimRef == nil {
-			klog.V(2).Infof("PV %s has no claim reference, skipping recovery", pv.Name)
-			continue
-		}
-
-		// Check if it's an Azure disk CSI volume
-		if pv.Spec.CSI != nil && pv.Spec.CSI.Driver == d.Name {
-			diskURI := pv.Spec.CSI.VolumeHandle
-
-			klog.V(3).Infof("Recovering migration monitor for PV: %s", pv.Name)
-
-			fromSKU := pv.Annotations[migrationSourceSKU]
-			if fromSKU == "" {
-				fromSKU = string(armcompute.DiskStorageAccountTypesPremiumLRS)
-			}
-			toSKU := armcompute.DiskStorageAccountTypesPremiumV2LRS
-
-			if pv.Spec.CSI.VolumeAttributes != nil {
-				if sku, exists := azureutils.ParseDiskParametersForKey(pv.Spec.CSI.VolumeAttributes, "storageAccountType"); exists {
-					if !strings.EqualFold(sku, string(fromSKU)) && !strings.EqualFold(sku, string(toSKU)) {
-						continue
-					}
-				}
-				if sku, exists := azureutils.ParseDiskParametersForKey(pv.Spec.CSI.VolumeAttributes, "skuName"); exists {
-					if !strings.EqualFold(sku, string(fromSKU)) && !strings.EqualFold(sku, string(toSKU)) {
-						continue
-					}
-				}
-			}
-
-			storageQtyVal := pv.Spec.Capacity[corev1.ResourceStorage]
-			storageQty := &storageQtyVal
-			volumeSizeInBytes := storageQty.Value()
-
-			if err := d.migrationMonitor.startMigrationMonitoring(ctx, false, true, diskURI, pv.Name, fromSKU, toSKU, volumeSizeInBytes); err != nil {
-				klog.Errorf("Failed to recover migration for PV %s: %v", pv.Name, err)
-			} else {
-				recoveredCount++
-			}
-		}
-	}
-
-	if recoveredCount > 0 {
-		klog.V(4).Infof("Recovered %d migration monitors from labels", recoveredCount)
+	for i := range pvList.Items {
+		d.recoverMigrationPV(ctx, &pvList.Items[i])
 	}
 	return nil
+}
+
+func (d *Driver) recoverMigrationPV(ctx context.Context, pv *corev1.PersistentVolume) {
+	// Get the associated PVC
+	if pv.Spec.ClaimRef == nil {
+		klog.V(2).Infof("PV %s has no claim reference, skipping recovery", pv.Name)
+		return
+	}
+
+	// Check if it's an Azure disk CSI volume
+	if pv.Spec.CSI != nil && pv.Spec.CSI.Driver == d.Name {
+		diskURI := pv.Spec.CSI.VolumeHandle
+
+		klog.V(3).Infof("Recovering migration monitor for PV: %s", pv.Name)
+
+		fromSKU := pv.Annotations[migrationSourceSKU]
+		if fromSKU == "" {
+			fromSKU = string(armcompute.DiskStorageAccountTypesPremiumLRS)
+		}
+		toSKU := armcompute.DiskStorageAccountTypesPremiumV2LRS
+
+		if pv.Spec.CSI.VolumeAttributes != nil {
+			if sku, exists := azureutils.ParseDiskParametersForKey(pv.Spec.CSI.VolumeAttributes, "storageAccountType"); exists {
+				if !strings.EqualFold(sku, string(fromSKU)) && !strings.EqualFold(sku, string(toSKU)) {
+					return
+				}
+			}
+			if sku, exists := azureutils.ParseDiskParametersForKey(pv.Spec.CSI.VolumeAttributes, "skuName"); exists {
+				if !strings.EqualFold(sku, string(fromSKU)) && !strings.EqualFold(sku, string(toSKU)) {
+					return
+				}
+			}
+		}
+
+		storageQtyVal := pv.Spec.Capacity[corev1.ResourceStorage]
+		storageQty := &storageQtyVal
+		volumeSizeInBytes := storageQty.Value()
+
+		if err := d.migrationMonitor.startMigrationMonitoring(ctx, false, true, diskURI, pv.Name, fromSKU, toSKU, volumeSizeInBytes); err != nil {
+			klog.Errorf("Failed to recover migration for PV %s: %v", pv.Name, err)
+		}
+	}
 }
