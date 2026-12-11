@@ -21,7 +21,6 @@ package azuredisk
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,15 +49,12 @@ const (
 	fsckErrorsUncorrected = 4
 	// 'fsck' found operational error, e.g fresh block device, device in-use
 	fsckOperationalError = 8
-	// FS_IOC_SHUTDOWN = _IOR('X', 125, __u32)
-	fsIocShutdown = 0x8004587D
 )
 
 var (
 	getDeviceNameFromMount = mount.GetDeviceNameFromMount
 	cleanupMountPoint      = mount.CleanupMountPoint
 	ioctlSetInt            = unix.IoctlSetInt
-	ioctlSetPointerInt     = unix.IoctlSetPointerInt
 	// wholeDiskNameRegexp captures the whole-disk prefix of a SCSI (sd*) or NVMe (nvme*) device name,
 	// dropping any partition suffix (sdc1 -> sdc, nvme0n1p1 -> nvme0n1); empty for anything else.
 	wholeDiskNameRegexp = regexp.MustCompile(`^sd[a-z]+|^nvme[0-9]+n[0-9]+`)
@@ -659,9 +655,9 @@ func (d *Driver) GetVolumeStats(_ context.Context, m *mount.SafeFormatAndMount, 
 	}, nil
 }
 
-// unmountAndInvalidateDevice shuts down the fs, unmounts the staging path and invalidates the backing device's caches
+// unmountAndInvalidateDevice unmounts the staging path and invalidates the backing device's caches
 // so any pending changes are flushed, mitigating cache inconsistencies especially with SCSI devices.
-// The fs shutdown and device cache invalidation are best-effort; only an unmount error is returned.
+// The device cache invalidation is best-effort; only an unmount error is returned.
 func unmountAndInvalidateDevice(stagingTargetPath string, io azureutils.IOHandler, m *mount.SafeFormatAndMount, enableSCSIDeviceDeletion bool) error {
 	// Resolve the underlying block device while still mounted.
 	devicePath, _, err := getDeviceNameFromMount(m, stagingTargetPath)
@@ -673,14 +669,6 @@ func unmountAndInvalidateDevice(stagingTargetPath string, io azureutils.IOHandle
 		}
 	}
 	wholeDiskName := wholeDiskNameRegexp.FindString(filepath.Base(devicePath))
-	// Shut down the fs before unmounting so a private clone can't keep it alive and re-dirty the cache.
-	// Only do so when the SCSI device is deleted afterwards; otherwise a same-node NodeStageVolume can
-	// remount the shut-down superblock and get EIO on every I/O.
-	if enableSCSIDeviceDeletion && strings.HasPrefix(wholeDiskName, "sd") {
-		if err := shutdownFilesystem(stagingTargetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			klog.Errorf("shutdownFilesystem - %v", err)
-		}
-	}
 
 	// Unmount the driver's global mount.
 	if err := cleanupMountPoint(stagingTargetPath, m, true /*extensiveMountPointCheck*/); err != nil {
@@ -724,40 +712,6 @@ var flushAndInvalidateBlockDevice = func(devicePath string) error {
 	defer unix.Close(fd)
 	if err := ioctlSetInt(fd, unix.BLKFLSBUF, 0); err != nil {
 		return fmt.Errorf("failed to flush buffers on device %s: %w", devicePath, err)
-	}
-	return nil
-}
-
-// shutdownFilesystem forces an orderly (flush-first) shutdown of the mount at stagingTargetPath via
-// FS_IOC_SHUTDOWN. It confirms through the open fd that the path is a real mount boundary (its fs
-// differs from its parent's) first, so a racing unmount can't shut down the node-root fs instead.
-// ext2/3/4 and xfs support the ioctl; others return ENOTTY/EINVAL and are a no-op.
-var shutdownFilesystem = func(stagingTargetPath string) error {
-	// O_DIRECTORY|O_NOFOLLOW also reject a file/symlink swapped in for the staging directory.
-	fd, err := unix.Open(stagingTargetPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return fmt.Errorf("failed to open mount %s: %w", stagingTargetPath, err)
-	}
-	defer unix.Close(fd)
-
-	// Require a mount boundary. Both stats go through the fd (parent via ".."), so nothing is
-	// re-resolved from a path and the check cannot race an unmount.
-	var self, parent unix.Stat_t
-	if err := unix.Fstat(fd, &self); err != nil {
-		return fmt.Errorf("failed to stat %s: %w", stagingTargetPath, err)
-	}
-	if err := unix.Fstatat(fd, "..", &parent, 0); err != nil {
-		return fmt.Errorf("failed to stat parent of %s: %w", stagingTargetPath, err)
-	}
-	if self.Dev == parent.Dev {
-		return fmt.Errorf("skipping shutdown of %s: not a mountpoint (%w)", stagingTargetPath, os.ErrNotExist) // the fd is on the parent (node root) fs
-	}
-
-	if err := ioctlSetPointerInt(fd, fsIocShutdown, 0); err != nil {
-		if errors.Is(err, unix.ENOTTY) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
-			return nil // filesystem does not support shutdown (e.g. btrfs)
-		}
-		return fmt.Errorf("failed to shut down filesystem at %s: %w", stagingTargetPath, err)
 	}
 	return nil
 }
