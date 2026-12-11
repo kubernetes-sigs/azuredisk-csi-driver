@@ -36,6 +36,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
@@ -59,8 +61,118 @@ func newLeaderMonitorForTest(client kubernetes.Interface, recorder record.EventR
 	return m
 }
 
-func TestMigrationMonitorSingleOwner(t *testing.T) {
+func TestNonLeaderModifyRetriesMigrationPublication(t *testing.T) {
+	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv"}, Spec: corev1.PersistentVolumeSpec{
+		ClaimRef: &corev1.ObjectReference{Name: "claim", Namespace: "default"},
+	}}
+	client := fake.NewClientset(pv, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default"}})
+	updates := 0
+	client.PrependReactor("update", "persistentvolumes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		updates++
+		switch updates {
+		case 1:
+			// A concurrent writer changes the PV between our read and write.
+			newer := pv.DeepCopy()
+			newer.Annotations = map[string]string{"other": "keep"}
+			if err := client.Tracker().Update(action.GetResource(), newer, ""); err != nil {
+				return true, nil, err
+			}
+			return true, nil, apierrors.NewConflict(corev1.Resource("persistentvolumes"), pv.Name, errors.New("stale version"))
+		case 2:
+			return true, nil, apierrors.NewServiceUnavailable("temporary outage")
+		}
+		return false, nil, nil
+	})
+	rec := record.NewFakeRecorder(2)
+	m := NewMigrationProgressMonitor(client, rec, nil)
+	t.Cleanup(m.Stop)
+	ctx := context.Background()
+	require.NoError(t, m.StartMigrationMonitoring(ctx, false, "disk", pv.Name, "Premium_LRS", armcompute.DiskStorageAccountTypesPremiumV2LRS, 1))
+	select {
+	case event := <-rec.Events:
+		require.Contains(t, event, ReasonSKUMigrationStarted)
+	case <-time.After(time.Second):
+		t.Fatal("modify request did not publish monitoring intent after the transient errors")
+	}
+	marked, err := client.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "true", marked.Labels[LabelMigrationInProgress])
+	require.Equal(t, "keep", marked.Annotations["other"])
+	require.Equal(t, "Premium_LRS", marked.Annotations[migrationSourceSKU])
+	require.False(t, m.IsMigrationActive("disk"))
+}
+
+func startMigrationReplica(t *testing.T, client kubernetes.Interface, rec record.EventRecorder) (*Driver, *mock_diskclient.MockInterface, context.CancelFunc) {
+	t.Helper()
 	ctrl := gomock.NewController(t)
+	fixture := getFakeDriverWithKubeClientForMigration(ctrl).(*fakeDriver)
+	fixture.Name = "disk.csi.azure.com"
+	fixture.cloud.KubeClient = client
+	disks := mock_diskclient.NewMockInterface(ctrl)
+	fixture.getClientFactory().(*mock_azclient.MockClientFactory).EXPECT().GetDiskClientForSub(gomock.Any()).Return(disks, nil).AnyTimes()
+	fixture.migrationMonitor = NewMigrationProgressMonitor(client, rec, fixture.GetDiskController())
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		fixture.runMigrationMonitorElection(ctx)
+	}()
+	t.Cleanup(func() { cancel(); <-stopped; fixture.migrationMonitor.Stop() })
+	return &fixture.Driver, disks, cancel
+}
+
+func TestMigrationMonitorHandoffBeforePVExists(t *testing.T) {
+	const diskID = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/disks/disk"
+	ctx := context.Background()
+	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default"}}
+	client := fake.NewClientset(claim)
+	rec := record.NewFakeRecorder(10)
+	waitForLeader := func(d *Driver) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			m := d.migrationMonitor
+			m.mutex.RLock()
+			defer m.mutex.RUnlock()
+			return m.owner != nil && m.owner.Err() == nil
+		}, 30*time.Second, 20*time.Millisecond)
+	}
+	a, _, loseLeadership := startMigrationReplica(t, client, rec)
+	waitForLeader(a)
+	b, second, _ := startMigrationReplica(t, client, rec)
+	second.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(&armcompute.Disk{
+		Properties: &armcompute.DiskProperties{CompletionPercent: ptr.To(float32(100))},
+	}, nil).Times(1)
+	start := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	pvs := client.CoreV1().PersistentVolumes()
+	_, err := pvs.Get(ctx, "pv", metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err))
+	loseLeadership()
+	a.migrationMonitor.Stop()
+	waitForLeader(b)
+	require.False(t, a.migrationMonitor.IsMigrationActive(diskID))
+	_, err = pvs.Create(ctx, &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv"}, Spec: corev1.PersistentVolumeSpec{
+		ClaimRef: &corev1.ObjectReference{Name: claim.Name, Namespace: claim.Namespace},
+		PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+			Driver: b.Name, VolumeHandle: diskID,
+			VolumeAttributes: map[string]string{migrationSourceSKU: "Standard_ZRS", migrationStartedAt: start},
+		}},
+	}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		pv, err := pvs.Get(ctx, "pv", metav1.GetOptions{})
+		return err == nil && pv.Annotations[migrationRestoreAccepted] == "true" &&
+			pv.Labels[LabelMigrationInProgress] == "" && !b.migrationMonitor.IsMigrationActive(diskID)
+	}, 5*time.Second, 20*time.Millisecond)
+	require.NoError(t, b.recoverMigrationMonitorsFromLabels(ctx))
+	require.Len(t, rec.Events, 2)
+	require.Contains(t, <-rec.Events, ReasonSKUMigrationStarted)
+	completed := <-rec.Events
+	require.Contains(t, completed, ReasonSKUMigrationCompleted)
+	require.Contains(t, completed, "Standard_ZRS to PremiumV2_LRS")
+	require.Contains(t, completed, "duration: 1h")
+}
+
+func TestMigrationMonitorSingleOwner(t *testing.T) {
 	const diskID = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/disks/disk"
 	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv"}, Spec: corev1.PersistentVolumeSpec{
 		ClaimRef: &corev1.ObjectReference{Name: "claim", Namespace: "default"},
@@ -80,29 +192,13 @@ func TestMigrationMonitorSingleOwner(t *testing.T) {
 		return true, w, err
 	})
 	rec := record.NewFakeRecorder(10)
-	replica := func() (*Driver, *mock_diskclient.MockInterface, context.CancelFunc) {
-		fixture := getFakeDriverWithKubeClientForMigration(ctrl).(*fakeDriver)
-		fixture.Name = pv.Spec.CSI.Driver
-		fixture.cloud.KubeClient = client
-		disks := mock_diskclient.NewMockInterface(ctrl)
-		fixture.getClientFactory().(*mock_azclient.MockClientFactory).EXPECT().GetDiskClientForSub(gomock.Any()).Return(disks, nil).AnyTimes()
-		fixture.migrationMonitor = NewMigrationProgressMonitor(client, rec, fixture.GetDiskController())
-		ctx, cancel := context.WithCancel(context.Background())
-		stopped := make(chan struct{})
-		go func() {
-			defer close(stopped)
-			fixture.runMigrationMonitorElection(ctx)
-		}()
-		t.Cleanup(func() { cancel(); <-stopped })
-		return &fixture.Driver, disks, cancel
-	}
-	a, first, loseLeadership := replica()
+	a, first, loseLeadership := startMigrationReplica(t, client, rec)
 	require.Eventually(t, func() bool {
 		a.migrationMonitor.mutex.RLock()
 		defer a.migrationMonitor.mutex.RUnlock()
 		return a.migrationMonitor.owner != nil
 	}, time.Second, time.Millisecond)
-	b, second, _ := replica()
+	b, second, _ := startMigrationReplica(t, client, rec)
 	select {
 	case <-watching:
 	case <-time.After(3 * time.Second):
@@ -1048,8 +1144,10 @@ func TestRemoveMigrationLabel(t *testing.T) {
 
 	// Create test PV with migration label
 	testPVC := &v1.PersistentVolume{
+		Spec: v1.PersistentVolumeSpec{PersistentVolumeSource: v1.PersistentVolumeSource{CSI: &v1.CSIPersistentVolumeSource{VolumeHandle: "disk-x"}}},
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "test-pv",
+			UID:  "original",
 			Labels: map[string]string{
 				LabelMigrationInProgress: "true",
 				"other.label":            "should-remain",
@@ -1072,9 +1170,34 @@ func TestRemoveMigrationLabel(t *testing.T) {
 
 	// Execute
 	ctx := context.Background()
-	err := monitor.removeMigrationLabel(ctx, "test-pv")
+	err := monitor.removeMigrationLabel(&MigrationTask{Context: ctx, PVName: "test-pv", PVUID: "original", DiskURI: "disk-x"})
 
 	assert.NoError(t, err)
+}
+
+func TestMigrationCleanupSkipsReusedPV(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct{ name, uid, disk string }{
+		{"replacement using same disk", "replacement", "disk-x"},
+		{"mismatched disk handle", "original", "disk-y"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pv := &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "data-pv", Labels: map[string]string{LabelMigrationInProgress: "true"},
+					Annotations: map[string]string{migrationSourceSKU: "Standard_ZRS"}},
+				Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{VolumeHandle: tc.disk}}},
+			}
+			pv.SetUID(types.UID(tc.uid))
+			client := fake.NewClientset(pv)
+			m := NewMigrationProgressMonitor(client, nil, nil)
+			require.NoError(t, m.removeMigrationLabel(&MigrationTask{Context: ctx, PVName: pv.Name, PVUID: "original", DiskURI: "disk-x"}))
+			require.Len(t, client.Actions(), 1)
+			require.Equal(t, "get", client.Actions()[0].GetVerb())
+			got, err := client.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, pv.ObjectMeta, got.ObjectMeta)
+		})
+	}
 }
 
 func TestMigrationMonitorControllerRestart_EndToEnd(t *testing.T) {
@@ -2148,6 +2271,7 @@ func TestMigrationTimeoutScenarios(t *testing.T) {
 		id := fmt.Sprintf("/subscriptions/test/resourceGroups/rg/providers/Microsoft.Compute/disks/%s", testVolumeName)
 
 		// Use a variable to track call count and ensure migration takes longer than timeout
+		testPV.Spec.CSI = &v1.CSIPersistentVolumeSource{VolumeHandle: id}
 		callCount := 0
 
 		// Set up mock expectations
