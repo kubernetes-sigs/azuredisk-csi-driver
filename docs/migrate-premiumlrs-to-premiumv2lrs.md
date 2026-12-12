@@ -15,6 +15,16 @@ These scripts automate:
 
 They are intended for controlled batches (not fire‑and‑forget across an entire large cluster without review).
 
+When migration monitoring is enabled, one controller replica holds the driver's migration-monitor Lease in `kube-system` and reports progress and completion. Other replicas can still handle CSI requests and mark PVs for the leader to monitor.
+The leader watches for newly marked PVs so requests handled by another replica do not wait for a scan. It also scans on Lease acquisition and every 10 minutes as a fallback. Active monitors continue polling Azure for progress every minute.
+After losing the Lease, that replica waits for its cancelled polling tasks to exit before trying to lead again. Other replicas can still take over during this wait.
+For a restore or clone into Premium SSD v2, the provisioner copies the source SKU and start time from the driver's response into the new PV. The leader watches all PVs, so it can start polling when the PV appears even if the request pod has exited. A persistent annotation records that the restore was picked up so later scans do not restart it after completion.
+If the controller handling a SKU change encounters a temporary Kubernetes error marking the PV, it retries the marker write even if it loses the Lease. It does not retry the Azure disk modification. The retry lasts only while that controller process is running.
+Once the marker is written, a failed `Started` notification does not publish it again. Monitoring can continue even if the PVC has no start event.
+Newly marked PVs store the source SKU, target SKU, and original monitoring start time in annotations until completion. A replacement leader uses these values instead of restarting the elapsed time. A different provisioning SKU does not prevent recovery of a recorded migration or pending restore. The provisioning SKU filter still applies to older label-only PVs.
+Marker writes verify the Azure disk ID and, after the first successful read, the Kubernetes PV UID. A retry stops on a mismatch. Cleanup also checks both identities before removing a marker.
+The initial timeout warns but keeps monitoring. At the maximum monitoring time (72 hours by default), the driver removes the expired attempt's marker so later scans do not restart it. This stops reporting; it does not cancel the Azure operation or mean that the migration failed.
+
 ---
 
 ## 2. Modes Overview
