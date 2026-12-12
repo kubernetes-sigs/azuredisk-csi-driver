@@ -255,6 +255,14 @@ func (d *Driver) runMigrationMonitorElection(ctx context.Context) {
 			return
 		}
 		elector.Run(ctx)
+		// Old tasks must leave activeTasks before this replica's next recovery scan.
+		if err := wait.PollUntilContextCancel(ctx, time.Second, true, func(context.Context) (bool, error) {
+			m.mutex.RLock()
+			defer m.mutex.RUnlock()
+			return len(m.activeTasks) == 0, nil
+		}); err != nil {
+			return // Election context cancelled.
+		}
 	}
 }
 
@@ -290,8 +298,12 @@ func (m *MigrationProgressMonitor) startMigrationMonitoring(ctx context.Context,
 				return err
 			}
 			task := &MigrationTask{Context: ctx, PVCName: pv.Spec.ClaimRef.Name, PVCNamespace: pv.Spec.ClaimRef.Namespace}
-			return m.emitMigrationEvent(task, corev1.EventTypeNormal, ReasonSKUMigrationStarted,
-				fmt.Sprintf("Started monitoring SKU migration from %s to %s for volume %s (timeout: %v)", fromSKU, toSKU, pvName, getMigrationTimeout(volumeSize)))
+			// A notification failure must not retry a marker the leader may already have cleared.
+			if err := m.emitMigrationEvent(task, corev1.EventTypeNormal, ReasonSKUMigrationStarted,
+				fmt.Sprintf("Started monitoring SKU migration from %s to %s for volume %s (timeout: %v)", fromSKU, toSKU, pvName, getMigrationTimeout(volumeSize))); err != nil {
+				klog.Warningf("Published migration marker for PV %s but could not report start: %v", pvName, err)
+			}
+			return nil
 		}
 		publish := func(ctx context.Context) error {
 			return retry.RetryOnConflict(retry.DefaultRetry, func() error { return publishOnce(ctx) })
@@ -467,6 +479,9 @@ func (m *MigrationProgressMonitor) monitorMigrationProgress(task *MigrationTask)
 
 		// Check if we've exceeded max migration timeout
 		if time.Since(task.StartTime) >= maxMigrationTimeout {
+			if err := m.removeMigrationLabel(task); err != nil && !apierrors.IsNotFound(err) {
+				return false, fmt.Errorf("failed to retire expired migration for PV %s: %w", task.PVName, err)
+			}
 			_ = m.emitMigrationEvent(task, corev1.EventTypeWarning, ReasonSKUMigrationTimeout,
 				fmt.Sprintf("Stopping monitoring the migration for the disk %s after waiting for %vh", task.DiskURI, maxMigrationTimeout.Hours()))
 			klog.Warningf("Migration monitoring for disk %s cancelling after waiting for %vh", task.DiskURI, maxMigrationTimeout.Hours())
@@ -715,6 +730,12 @@ func (m *MigrationProgressMonitor) removeMigrationLabel(task *MigrationTask) err
 	if pv.UID != task.PVUID || pv.Spec.CSI == nil || !strings.EqualFold(pv.Spec.CSI.VolumeHandle, task.DiskURI) {
 		klog.V(2).Infof("Skipping migration cleanup for disk %s: PV %s no longer matches the monitored volume", task.DiskURI, task.PVName)
 		return nil
+	}
+	if stamp := pv.Annotations[migrationStartedAt]; stamp != "" {
+		if start, err := time.Parse(time.RFC3339Nano, stamp); err == nil && !start.Equal(task.StartTime) {
+			klog.V(2).Infof("Skipping migration cleanup for PV %s: a newer attempt is marked", pv.Name)
+			return nil
+		}
 	}
 
 	delete(pv.Labels, LabelMigrationInProgress)
