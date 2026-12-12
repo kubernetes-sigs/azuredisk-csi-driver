@@ -274,6 +274,7 @@ func (d *fakeDriver) GetDiskController() *ManagedDiskController {
 func (d *fakeDriver) GetMigrationMonitor() *MigrationProgressMonitor {
 	if d.migrationMonitor == nil {
 		d.migrationMonitor = NewMigrationProgressMonitor(d.kubeClient, d.eventRecorder, d.GetDiskController())
+		d.migrationMonitor.owner = context.Background()
 	}
 	return d.migrationMonitor
 }
@@ -284,6 +285,7 @@ func (d *fakeDriver) SetMigrationMonitor(monitor *MigrationProgressMonitor) {
 	} else {
 		d.migrationMonitor = monitor
 	}
+	d.migrationMonitor.owner = context.Background()
 }
 
 func (d *fakeDriver) RecoverMigrationMonitor(ctx context.Context) error {
