@@ -426,8 +426,11 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
 
-	// Start migration monitoring if enabled
-	d.startSKUMigrationMonitor(ctx, true, sourceSKU, skuName, diskURI, req.Name, volSizeBytes)
+	// The provisioner copies volume context into the PV even if this replica exits.
+	if d.migrationMonitor != nil && skuName == armcompute.DiskStorageAccountTypesPremiumV2LRS && sourceSKU != "" && sourceSKU != string(skuName) {
+		diskParams.VolumeContext[migrationSourceSKU] = sourceSKU
+		diskParams.VolumeContext[migrationStartedAt] = time.Now().UTC().Format(time.RFC3339Nano)
+	}
 
 	isOperationSucceeded = true
 	klog.V(2).Infof("create azure disk(%s) account type(%s) rg(%s) location(%s) size(%d) tags(%s) successfully", diskParams.DiskName, skuName, diskParams.ResourceGroup, diskParams.Location, requestGiB, diskParams.Tags)
