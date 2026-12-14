@@ -39,6 +39,8 @@ const sysClassBlockPath = "/sys/class/block/"
 func scsiHostRescan(io azureutils.IOHandler, m *mount.SafeFormatAndMount) {
 }
 
+func setSCSIScanMode(_ azureutils.IOHandler, _ string) error { return nil }
+
 func formatAndMount(source, target, fstype string, options []string, m *mount.SafeFormatAndMount, _ chan any, _ time.Duration) error {
 	return nil
 }
@@ -125,6 +127,6 @@ func (d *Driver) GetVolumeStats(ctx context.Context, m *mount.SafeFormatAndMount
 }
 
 // unmountAndInvalidateDevice just unmounts on Darwin (present only so unit tests build on macOS).
-func unmountAndInvalidateDevice(stagingTargetPath string, _ azureutils.IOHandler, m *mount.SafeFormatAndMount, _ bool) error {
+func unmountAndInvalidateDevice(stagingTargetPath string, _ azureutils.IOHandler, m *mount.SafeFormatAndMount) error {
 	return CleanupMountPoint(stagingTargetPath, m, true /*extensiveMountPointCheck*/)
 }

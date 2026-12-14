@@ -45,7 +45,6 @@ type DriverOptions struct {
 
 	//only used in v1
 	EnableDiskOnlineResize             bool
-	EnableSCSIDeviceDeletion           bool
 	AllowEmptyCloudConfig              bool
 	EnableListVolumes                  bool
 	EnableListSnapshots                bool
@@ -76,6 +75,7 @@ type DriverOptions struct {
 	DisableAVSetNodes                  bool
 	RemoveNotReadyTaint                bool
 	NeverStopTaintRemoval              bool
+	SCSIScanMode                       string
 	TaintRemovalInitialDelayInSeconds  int64
 	MaxConcurrentFormat                int64
 	ConcurrentFormatTimeout            int64
@@ -109,7 +109,6 @@ func (o *DriverOptions) AddFlags() *flag.FlagSet {
 	fs.Var(&goFlagFeatureGate{gate: o.FeatureGates}, "feature-gates", fmt.Sprintf("A set of Azure Disk CSI driver feature gates in key=value form. Known features: %s", strings.Join(o.FeatureGates.KnownFeatures(), ", ")))
 	//only used in v1
 	fs.BoolVar(&o.EnableDiskOnlineResize, "enable-disk-online-resize", true, "boolean flag to enable disk online resize")
-	fs.BoolVar(&o.EnableSCSIDeviceDeletion, "enable-scsi-device-deletion", true, "delete the Linux SCSI device after unmounting and flushing its caches in NodeUnstageVolume")
 	fs.BoolVar(&o.AllowEmptyCloudConfig, "allow-empty-cloud-config", true, "Whether allow running driver without cloud config")
 	fs.BoolVar(&o.EnableListVolumes, "enable-list-volumes", false, "boolean flag to enable ListVolumes on controller")
 	fs.BoolVar(&o.EnableListSnapshots, "enable-list-snapshots", false, "boolean flag to enable ListSnapshots on controller")
@@ -139,6 +138,7 @@ func (o *DriverOptions) AddFlags() *flag.FlagSet {
 	fs.BoolVar(&o.DisableAVSetNodes, "disable-avset-nodes", false, "disable DisableAvailabilitySetNodes in cloud config for controller")
 	fs.BoolVar(&o.RemoveNotReadyTaint, "remove-not-ready-taint", true, "remove NotReady taint from node when node is ready")
 	fs.BoolVar(&o.NeverStopTaintRemoval, "never-stop-taint-removal", true, "if true, taint removal will never stop, otherwise it will stop after the first successful removal")
+	fs.StringVar(&o.SCSIScanMode, "scsi-scan-mode", "manual", "async or sync lets the Linux kernel scan SCSI disks on its own, risking inappropriately timed disk removals")
 	fs.Int64Var(&o.TaintRemovalInitialDelayInSeconds, "taint-removal-initial-delay-seconds", 30, "initial delay in seconds for taint removal")
 	fs.StringVar(&o.Endpoint, "endpoint", "unix://tmp/csi.sock", "CSI endpoint")
 	fs.Int64Var(&o.MaxConcurrentFormat, "max-concurrent-format", 2, "maximum number of concurrent format exec calls")
