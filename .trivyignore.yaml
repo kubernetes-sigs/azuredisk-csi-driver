@@ -1,0 +1,14 @@
+---
+vulnerabilities:
+  - id: CVE-2026-97050
+    paths:
+      - azurediskplugin
+      - /azurediskplugin
+    expired_at: 2027-03-09
+    statement: >-
+      Not affected in the Go 1.26.12 driver build: the encoding/json affected
+      range starts at Go 1.27, and the older-Go affected package,
+      encoding/json/v2, is not linked into this binary. The Trivy workflow
+      builds with Go 1.26.12 without GOEXPERIMENT=jsonv2. Reassess this
+      exception before changing that toolchain or enabling experimental JSON v2.
+      https://github.com/golang/vulndb/blob/master/data/reports/GO-2026-7038.yaml

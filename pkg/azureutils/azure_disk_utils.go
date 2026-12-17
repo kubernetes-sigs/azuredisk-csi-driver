@@ -22,6 +22,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
 	api "k8s.io/kubernetes/pkg/apis/core"
@@ -152,7 +155,7 @@ func GetCloudProviderFromClient(ctx context.Context, kubeClient clientset.Interf
 	var fromSecret bool
 	var err error
 	az := &azure.Cloud{}
-	if kubeClient != nil {
+	if kubeClient != nil && secretName != "" && secretNamespace != "" {
 		klog.V(2).Infof("reading cloud config from secret %s/%s", secretNamespace, secretName)
 		config, err = configloader.Load[azureconfig.Config](ctx, &configloader.K8sSecretLoaderConfig{
 			K8sSecretConfig: configloader.K8sSecretConfig{
@@ -172,7 +175,11 @@ func GetCloudProviderFromClient(ctx context.Context, kubeClient clientset.Interf
 	}
 
 	if config == nil {
-		klog.V(2).Infof("could not read cloud config from secret %s/%s", secretNamespace, secretName)
+		if secretName == "" || secretNamespace == "" {
+			klog.V(2).Infof("reading cloud config from a Kubernetes secret is disabled")
+		} else {
+			klog.V(2).Infof("could not read cloud config from secret %s/%s", secretNamespace, secretName)
+		}
 		credFile, ok := os.LookupEnv(consts.DefaultAzureCredentialFileEnv)
 		if ok && strings.TrimSpace(credFile) != "" {
 			klog.V(2).Infof("%s env var set as %v", consts.DefaultAzureCredentialFileEnv, credFile)
@@ -248,7 +255,7 @@ func GetCloudProviderFromClient(ctx context.Context, kubeClient clientset.Interf
 	return az, nil
 }
 
-func GetKubeClient(kubeconfig string, qps float64, burst int) (clientset.Interface, error) {
+func GetKubeConfig(kubeconfig string, qps float64, burst int) (*rest.Config, error) {
 	config, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
 	if err != nil {
 		return nil, err
@@ -259,6 +266,15 @@ func GetKubeClient(kubeconfig string, qps float64, burst int) (clientset.Interfa
 	}
 	if burst > 0 {
 		config.Burst = burst
+	}
+
+	return config, nil
+}
+
+func GetKubeClient(kubeconfig string, qps float64, burst int) (clientset.Interface, error) {
+	config, err := GetKubeConfig(kubeconfig, qps, burst)
+	if err != nil {
+		return nil, err
 	}
 
 	return clientset.NewForConfig(config)
@@ -318,6 +334,28 @@ func GetFStype(attributes map[string]string) string {
 		}
 	}
 	return ""
+}
+
+// SupportedFSTypes returns the filesystem types this node can actually format and mount.
+// The Linux image ships e2fsprogs/xfsprogs/btrfs-progs but no NTFS formatter, and the
+// Windows mounters ignore fstype and always format NTFS, so the sets are disjoint.
+func SupportedFSTypes() []string {
+	if runtime.GOOS == "windows" {
+		return []string{"ntfs"}
+	}
+	return []string{"btrfs", "ext2", "ext3", "ext4", "xfs"}
+}
+
+// NormalizeFSType lowercases fsType and verifies it is supported on the current OS.
+// The value reaches `mkfs.<fstype>` and `mount -t <fstype>`, so restricting it also
+// prevents untrusted volume attributes from selecting an arbitrary helper binary.
+func NormalizeFSType(fsType string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(fsType))
+	supported := SupportedFSTypes()
+	if !slices.Contains(supported, normalized) {
+		return "", fmt.Errorf("fsType(%q) is not supported on %s, supported fsTypes are %v", normalized, runtime.GOOS, supported)
+	}
+	return normalized, nil
 }
 
 func GetMaxShares(attributes map[string]string) (int, error) {
@@ -671,6 +709,10 @@ func ParseDiskParameters(parameters map[string]string) (ManagedDiskParameters, e
 			}
 		case consts.TagValueDelimiterField:
 			tagValueDelimiter = v
+		case consts.AttachModeField:
+			// No need to do anything, just don't fail the validation.
+			// These parameters only need to remain available in the volume context.
+			continue
 		default:
 			// accept all device settings params
 			// device settings need to start with azureconstants.DeviceSettingsKeyPrefix
@@ -809,8 +851,10 @@ func IsThrottlingError(err error) bool {
 	return false
 }
 
-// getRetryAfterSeconds returns the number of seconds to wait from the error message
-func getRetryAfterSeconds(err error) int {
+// GetRetryAfterSeconds returns the ARM "Retry-After" back-off (in seconds)
+// parsed from a throttling error, or 0 when none is present. It exposes the
+// uncapped delay for telemetry; sleep-policy callers apply their own cap.
+func GetRetryAfterSeconds(err error) int {
 	if err == nil {
 		return 0
 	}
@@ -818,13 +862,15 @@ func getRetryAfterSeconds(err error) int {
 	match := re.FindStringSubmatch(err.Error())
 	if len(match) > 1 {
 		if retryAfter, err := strconv.Atoi(match[1]); err == nil {
-			if retryAfter > consts.MaxThrottlingSleepSec {
-				return consts.MaxThrottlingSleepSec
-			}
 			return retryAfter
 		}
 	}
 	return 0
+}
+
+// getRetryAfterSeconds caps the parsed delay for sleep-policy callers.
+func getRetryAfterSeconds(err error) int {
+	return min(GetRetryAfterSeconds(err), consts.MaxThrottlingSleepSec)
 }
 
 // SetKeyValueInMap set key/value pair in map
@@ -862,7 +908,10 @@ func GenerateVolumeName(clusterName, pvName string, maxLength int) string {
 func RemoveOptionIfExists(options []string, removeOption string) ([]string, bool) {
 	for i, option := range options {
 		if option == removeOption {
-			return append(options[:i], options[i+1:]...), true
+			result := make([]string, 0, len(options)-1)
+			result = append(result, options[:i]...)
+			result = append(result, options[i+1:]...)
+			return result, true
 		}
 	}
 	return options, false

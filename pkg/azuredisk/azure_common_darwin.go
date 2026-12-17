@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"k8s.io/klog/v2"
@@ -38,7 +39,7 @@ const sysClassBlockPath = "/sys/class/block/"
 func scsiHostRescan(io azureutils.IOHandler, m *mount.SafeFormatAndMount) {
 }
 
-func formatAndMount(source, target, fstype string, options []string, m *mount.SafeFormatAndMount) error {
+func formatAndMount(source, target, fstype string, options []string, m *mount.SafeFormatAndMount, _ chan any, _ time.Duration) error {
 	return nil
 }
 
@@ -121,4 +122,9 @@ func rescanAllVolumes(io azureutils.IOHandler) error {
 
 func (d *Driver) GetVolumeStats(ctx context.Context, m *mount.SafeFormatAndMount, volumeID, target string, hostutil hostUtil) ([]*csi.VolumeUsage, error) {
 	return []*csi.VolumeUsage{}, nil
+}
+
+// unmountAndInvalidateDevice just unmounts on Darwin (present only so unit tests build on macOS).
+func unmountAndInvalidateDevice(stagingTargetPath string, _ azureutils.IOHandler, m *mount.SafeFormatAndMount, _ bool) error {
+	return CleanupMountPoint(stagingTargetPath, m, true /*extensiveMountPointCheck*/)
 }

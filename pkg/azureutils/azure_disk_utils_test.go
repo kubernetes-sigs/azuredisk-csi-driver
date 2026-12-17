@@ -23,6 +23,8 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -316,7 +318,7 @@ users:
 				t.Errorf("desc: %s,\n input: %q, GetCloudProvider err: %v, expectedErr: %v", test.desc, test.kubeconfig, err, test.expectedErr)
 			}
 		}
-		cloud, err := GetCloudProviderFromClient(context.Background(), kubeClient, "", "", test.userAgent, test.allowEmptyCloudConfig, false, false, -1)
+		cloud, err := GetCloudProviderFromClient(context.Background(), kubeClient, "azure-cloud-provider", "kube-system", test.userAgent, test.allowEmptyCloudConfig, false, false, -1)
 		if ((err == nil) == (test.expectedErr == nil)) && !reflect.DeepEqual(err, test.expectedErr) && !strings.Contains(err.Error(), test.expectedErr.Error()) {
 			t.Errorf("desc: %s,\n input: %q, GetCloudProvider err: %v, expectedErr: %v", test.desc, test.kubeconfig, err, test.expectedErr)
 		}
@@ -427,6 +429,52 @@ func TestGetFStype(t *testing.T) {
 		if result != test.expected {
 			t.Errorf("input: %q, GetFStype result: %s, expected: %s", test.options, result, test.expected)
 		}
+	}
+}
+
+func TestNormalizeFSType(t *testing.T) {
+	type testCase struct {
+		fsType      string
+		expected    string
+		expectError bool
+	}
+
+	// Rejected on every platform.
+	tests := []testCase{
+		{"", "", true},
+		{"vfat", "", true},
+		{"ext4;rm -rf /", "", true},
+		{"../../../bin/sh", "", true},
+		{"-t", "", true},
+	}
+
+	// The supported set is disjoint between platforms: the Linux image ships no NTFS
+	// formatter, and the Windows mounters only ever format NTFS.
+	if runtime.GOOS == "windows" {
+		tests = append(tests,
+			testCase{"ntfs", "ntfs", false},
+			testCase{"NTFS", "ntfs", false},
+			testCase{"  ntfs  ", "ntfs", false},
+			testCase{"ext4", "", true},
+			testCase{"xfs", "", true},
+		)
+	} else {
+		tests = append(tests,
+			testCase{"ext4", "ext4", false},
+			testCase{"ext3", "ext3", false},
+			testCase{"ext2", "ext2", false},
+			testCase{"xfs", "xfs", false},
+			testCase{"btrfs", "btrfs", false},
+			testCase{"XFS", "xfs", false},
+			testCase{"  ext4  ", "ext4", false},
+			testCase{"ntfs", "", true},
+		)
+	}
+
+	for _, test := range tests {
+		result, err := NormalizeFSType(test.fsType)
+		assert.Equal(t, test.expectError, err != nil, "input: %q, err: %v", test.fsType, err)
+		assert.Equal(t, test.expected, result, "input: %q", test.fsType)
 	}
 }
 
@@ -1797,6 +1845,9 @@ func TestGetAttachDiskInitialDelay(t *testing.T) {
 }
 
 func TestGetRetryAfterSeconds(t *testing.T) {
+	if got := GetRetryAfterSeconds(errors.New("RetryAfter: 2170s")); got != 2170 {
+		t.Fatalf("telemetry retry delay = %d, want uncapped 2170", got)
+	}
 	tests := []struct {
 		desc     string
 		err      error
@@ -1957,12 +2008,16 @@ func TestRemoveOptionIfExists(t *testing.T) {
 	}
 
 	for _, test := range tests {
+		original := slices.Clone(test.options)
 		result, exists := RemoveOptionIfExists(test.options, test.removeOption)
 		if !reflect.DeepEqual(result, test.expectedOptions) {
 			t.Errorf("test[%s]: unexpected output: %v, expected result: %v", test.desc, result, test.expectedOptions)
 		}
 		if exists != test.expected {
 			t.Errorf("test[%s]: unexpected output: %v, expected result: %v", test.desc, exists, test.expected)
+		}
+		if !reflect.DeepEqual(test.options, original) {
+			t.Errorf("test[%s]: input slice was mutated: got %v, want %v", test.desc, test.options, original)
 		}
 	}
 }

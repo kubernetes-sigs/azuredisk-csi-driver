@@ -21,8 +21,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -73,10 +75,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 	
-package optimization
-	
-import (
-)`
+package optimization`
 	var sb strings.Builder
 	diskMapStart := "	DiskSkuMap = map[string]map[string]DiskSkuInfo{"
 	diskMapEnd := "	}"
@@ -89,7 +88,7 @@ import (
 	nodeMapEnd := "	}"
 
 	defer os.Remove(SkusFullfilePath)
-	skusFilePath := "pkg/azuredisk/azure_skus_map.go"
+	skusFilePath := "pkg/optimization/azure_skus_map.go"
 
 	skuMap := map[string]bool{}
 
@@ -114,8 +113,13 @@ import (
 		return
 	}
 
+	// Start from the existing maps: `az vm list-skus` only returns the SKUs offered to the
+	// current subscription, so entries missing from its output are kept, not dropped.
 	diskSkuInfoMap := map[string]map[string]optimization.DiskSkuInfo{}
-	vmSkuInfoMap := map[string]optimization.NodeInfo{}
+	for account, sizes := range optimization.DiskSkuMap {
+		diskSkuInfoMap[account] = maps.Clone(sizes)
+	}
+	vmSkuInfoMap := maps.Clone(optimization.NodeInfoMap)
 
 	for _, sku := range resources {
 		resType := strings.ToLower(*sku.ResourceType)
@@ -165,11 +169,13 @@ import (
 
 	// Write the disk map
 	appendWithErrCheck(&sb, diskMapStart)
-	for account, sizes := range diskSkuInfoMap {
+	for _, account := range slices.Sorted(maps.Keys(diskSkuInfoMap)) {
+		sizes := diskSkuInfoMap[account]
 		appendWithErrCheck(&sb, "\n")
 		appendWithErrCheck(&sb, fmt.Sprintf(accStart, account))
 
-		for size, sku := range sizes {
+		for _, size := range slices.Sorted(maps.Keys(sizes)) {
+			sku := sizes[size]
 			//diskSku := `"%s": DiskSkuInfo{storageAccountType: "%s", storageTier: "%s", diskSize: "%s",
 			//maxAllowedShares: %s, maxBurstIops: %s, maxIops: %s, maxBwMbps: %s, maxBurstBwMbps: %s, maxSizeGiB: %s},`
 			appendWithErrCheck(&sb, "\n")
@@ -189,7 +195,8 @@ import (
 	appendWithErrCheck(&sb, nodeMapStart)
 
 	//nodeInfo := `	"%s": NodeInfo{skuName: "%s", maxDataDiskCount: %s, vcpus: %s, maxBurstIops: %s, maxIops: %s, maxBwMbps: %s, maxBurstBwMbps: %s},`
-	for vm, sku := range vmSkuInfoMap {
+	for _, vm := range slices.Sorted(maps.Keys(vmSkuInfoMap)) {
+		sku := vmSkuInfoMap[vm]
 		appendWithErrCheck(&sb, "\n")
 		appendWithErrCheck(&sb, fmt.Sprintf(nodeInfo, vm, sku.SkuName, strconv.Itoa(sku.MaxDataDiskCount), strconv.Itoa(sku.VCpus),
 			strconv.Itoa(sku.MaxBurstIops), strconv.Itoa(sku.MaxIops), formatInt(sku.MaxBwMbps), formatInt(sku.MaxBurstBwMbps)))

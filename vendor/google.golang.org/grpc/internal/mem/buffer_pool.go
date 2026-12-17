@@ -26,11 +26,25 @@ import (
 	"slices"
 	"sort"
 	"sync"
+
+	"google.golang.org/grpc/internal"
 )
 
 const (
 	goPageSize = 4 * 1024 // 4KiB. N.B. this must be a power of 2.
 )
+
+var (
+	// BufferPoolingThreshold is the minimum size of a buffer that can be pooled.
+	// This is used to determine whether to pool buffers or allocate them directly.
+	BufferPoolingThreshold = 1 << 10
+)
+
+func init() {
+	internal.SetBufferPoolingThresholdForTesting = func(threshold int) {
+		BufferPoolingThreshold = threshold
+	}
+}
 
 var uintSize = bits.UintSize // use a variable for mocking during tests.
 
@@ -144,7 +158,14 @@ func (b *BinaryTieredBufferPool) Get(size int) *[]byte {
 }
 
 func (b *BinaryTieredBufferPool) poolForGet(size int) bufferPool {
-	if size == 0 || size > b.maxPoolCap {
+	if size == 0 {
+		// A zero-length request needs no pooled storage. Routing it to the
+		// fallback pool would clear the entire capacity of whatever buffer
+		// happens to be pooled there. Match poolForPut, which already
+		// discards zero-capacity buffers via NopBufferPool.
+		return NopBufferPool{}
+	}
+	if size > b.maxPoolCap {
 		return b.fallbackPool
 	}
 
@@ -345,5 +366,40 @@ func (p *SimpleBufferPool) Get(size int) *[]byte {
 
 // Put returns a buffer to the pool.
 func (p *SimpleBufferPool) Put(buf *[]byte) {
+	p.pool.Put(buf)
+}
+
+// MaxSizeBufferPool wraps a bufferPool and enforces a maximum buffer size that
+// will be served from or returned to the wrapped pool. Buffers larger than
+// maxSize are allocated directly without pooling and discarded on Put.
+type MaxSizeBufferPool struct {
+	pool    bufferPool
+	maxSize int
+}
+
+// NewMaxSizeBufferPool returns a BufferPool that delegates to pool for buffers
+// up to maxSize bytes and uses NopBufferPool for larger buffers.
+func NewMaxSizeBufferPool(pool bufferPool, maxSize int) *MaxSizeBufferPool {
+	return &MaxSizeBufferPool{
+		pool:    pool,
+		maxSize: maxSize,
+	}
+}
+
+// Get returns a buffer with specified length from the wrapped pool if length is
+// at most maxSize, or allocates a new unpooled buffer otherwise.
+func (p *MaxSizeBufferPool) Get(length int) *[]byte {
+	if length > p.maxSize {
+		return NopBufferPool{}.Get(length)
+	}
+	return p.pool.Get(length)
+}
+
+// Put returns a buffer to the wrapped pool if its capacity is at most maxSize;
+// otherwise the buffer is discarded.
+func (p *MaxSizeBufferPool) Put(buf *[]byte) {
+	if cap(*buf) > p.maxSize {
+		return
+	}
 	p.pool.Put(buf)
 }

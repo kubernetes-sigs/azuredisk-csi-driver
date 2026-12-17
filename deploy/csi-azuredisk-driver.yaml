@@ -5,8 +5,8 @@ metadata:
   name: disk.csi.azure.com
   annotations:
     csiDriver: latest
-    snapshot: v6.2.1
+    snapshot: v8.7.1
 spec:
   attachRequired: true
-  podInfoOnMount: false
+  podInfoOnMount: true
   fsGroupPolicy: File
