@@ -172,7 +172,7 @@ func (t *TestVolumeSnapshotClass) ReadyToUse(ctx context.Context, snapshot *snap
 		if err != nil {
 			return false, fmt.Errorf("did not see ReadyToUse: %v", err)
 		}
-		return *vs.Status.ReadyToUse, nil
+		return vs.Status != nil && ptr.Deref(vs.Status.ReadyToUse, false), nil
 	})
 	framework.ExpectNoError(err)
 }
@@ -321,7 +321,8 @@ func (t *TestPersistentVolumeClaim) WaitForBound(ctx context.Context) v1.Persist
 }
 
 func generatePVC(namespace, storageClassName, name, claimSize string, volumeMode v1.PersistentVolumeMode, accessMode v1.PersistentVolumeAccessMode, dataSource *v1.TypedLocalObjectReference) *v1.PersistentVolumeClaim {
-	if accessMode != v1.ReadWriteOnce && accessMode != v1.ReadOnlyMany && accessMode != v1.ReadWriteMany {
+	if accessMode != v1.ReadWriteOnce && accessMode != v1.ReadOnlyMany &&
+		accessMode != v1.ReadWriteMany && accessMode != v1.ReadWriteOncePod {
 		accessMode = v1.ReadWriteOnce
 	}
 
@@ -636,6 +637,13 @@ func NewTestStatefulset(c clientset.Interface, ns *v1.Namespace, command string,
 	generateName := "azuredisk-volume-tester-"
 	selectorValue := fmt.Sprintf("%s%d", generateName, rand.Int())
 	replicas := int32(1)
+	var volumeMounts []v1.VolumeMount
+	var volumeDevices []v1.VolumeDevice
+	if pvc.Spec.VolumeMode != nil && *pvc.Spec.VolumeMode == v1.PersistentVolumeBlock {
+		volumeDevices = []v1.VolumeDevice{{Name: volumeName, DevicePath: mountPath}}
+	} else {
+		volumeMounts = []v1.VolumeMount{{Name: volumeName, MountPath: mountPath, ReadOnly: readOnly}}
+	}
 	var volumeClaimTest []v1.PersistentVolumeClaim
 	volumeClaimTest = append(volumeClaimTest, *pvc)
 	testStatefulset := &TestStatefulset{
@@ -658,17 +666,12 @@ func NewTestStatefulset(c clientset.Interface, ns *v1.Namespace, command string,
 						NodeSelector: map[string]string{"kubernetes.io/os": "linux"},
 						Containers: []v1.Container{
 							{
-								Name:    "volume-tester",
-								Image:   imageutils.GetE2EImage(imageutils.BusyBox),
-								Command: []string{"/bin/sh"},
-								Args:    []string{"-c", command},
-								VolumeMounts: []v1.VolumeMount{
-									{
-										Name:      volumeName,
-										MountPath: mountPath,
-										ReadOnly:  readOnly,
-									},
-								},
+								Name:          "volume-tester",
+								Image:         imageutils.GetE2EImage(imageutils.BusyBox),
+								Command:       []string{"/bin/sh"},
+								Args:          []string{"-c", command},
+								VolumeMounts:  volumeMounts,
+								VolumeDevices: volumeDevices,
 							},
 						},
 						RestartPolicy: v1.RestartPolicyAlways,

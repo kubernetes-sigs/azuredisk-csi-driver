@@ -53,8 +53,11 @@ type DynamicallyProvisionedVolumeSnapshotTest struct {
 }
 
 func (t *DynamicallyProvisionedVolumeSnapshotTest) Run(ctx context.Context, client clientset.Interface, restclient restclientset.Interface, namespace *v1.Namespace) {
-	tpod := NewTestPod(client, namespace, t.Pod.Cmd, t.Pod.IsWindows, t.Pod.WinServerVer)
 	volume := t.Pod.Volumes[0]
+	fsType, err := volume.requestedFilesystem(t.StorageClassParameters)
+	framework.ExpectNoError(err)
+	source := t.Pod.withFilesystemCheck(volume, fsType)
+	tpod := NewTestPod(client, namespace, source.Cmd, source.IsWindows, source.WinServerVer)
 	tpvc, pvcCleanup := volume.SetupDynamicPersistentVolumeClaim(ctx, client, namespace, t.CSIDriver, t.StorageClassParameters)
 	for i := range pvcCleanup {
 		defer pvcCleanup[i](ctx)
@@ -129,8 +132,9 @@ func (t *DynamicallyProvisionedVolumeSnapshotTest) Run(ctx context.Context, clie
 		Kind: VolumeSnapshotKind,
 		Name: snapshot.Name,
 	}
-	t.PodWithSnapshot.Volumes = []VolumeDetails{snapshotVolume}
-	tPodWithSnapshot, tPodWithSnapshotCleanup := t.PodWithSnapshot.SetupWithDynamicVolumes(ctx, client, namespace, t.CSIDriver, t.StorageClassParameters)
+	restore := t.PodWithSnapshot.withFilesystemCheck(snapshotVolume, fsType)
+	restore.Volumes = []VolumeDetails{snapshotVolume}
+	tPodWithSnapshot, tPodWithSnapshotCleanup := restore.SetupWithDynamicVolumes(ctx, client, namespace, t.CSIDriver, t.StorageClassParameters)
 	for i := range tPodWithSnapshotCleanup {
 		defer tPodWithSnapshotCleanup[i](ctx)
 	}

@@ -19,6 +19,7 @@ package testsuites
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 
@@ -28,6 +29,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	restclientset "k8s.io/client-go/rest"
+	"k8s.io/kubernetes/test/e2e/framework"
 
 	"sigs.k8s.io/azuredisk-csi-driver/test/e2e/driver"
 )
@@ -176,13 +178,10 @@ func (pod *PodDetails) SetupWithPreProvisionedVolumes(ctx context.Context, clien
 func (pod *PodDetails) SetupDeployment(ctx context.Context, client clientset.Interface, namespace *v1.Namespace, csiDriver driver.DynamicPVTestDriver, storageClassParameters map[string]string) (*TestDeployment, []func(context.Context)) {
 	cleanupFuncs := make([]func(context.Context), 0)
 	volume := pod.Volumes[0]
-	ginkgo.By("setting up the StorageClass")
-	storageClass := csiDriver.GetDynamicProvisionStorageClass(storageClassParameters, volume.MountOptions, volume.ReclaimPolicy, volume.VolumeBindingMode, volume.AllowedTopologyValues, namespace.Name)
-	tsc := NewTestStorageClass(client, namespace, storageClass)
-	createdStorageClass := tsc.Create(ctx)
-	cleanupFuncs = append(cleanupFuncs, tsc.Cleanup)
+	tsc, cleanup := volume.CreateStorageClass(ctx, client, namespace, csiDriver, storageClassParameters)
+	cleanupFuncs = append(cleanupFuncs, cleanup)
 	ginkgo.By("setting up the PVC")
-	tpvc := NewTestPersistentVolumeClaim(client, namespace, volume.ClaimSize, volume.VolumeMode, volume.VolumeAccessMode, &createdStorageClass)
+	tpvc := NewTestPersistentVolumeClaim(client, namespace, volume.ClaimSize, volume.VolumeMode, volume.VolumeAccessMode, tsc.storageClass)
 	tpvc.Create(ctx)
 	if volume.VolumeBindingMode == nil || *volume.VolumeBindingMode == storagev1.VolumeBindingImmediate {
 		tpvc.WaitForBound(ctx)
@@ -239,13 +238,10 @@ func (pod *PodDetails) SetupDeploymentWithPreProvisionedVolumes(ctx context.Cont
 func (pod *PodDetails) SetupStatefulset(ctx context.Context, client clientset.Interface, namespace *v1.Namespace, csiDriver driver.DynamicPVTestDriver, storageClassParameters map[string]string) (*TestStatefulset, []func(context.Context)) {
 	cleanupFuncs := make([]func(context.Context), 0)
 	volume := pod.Volumes[0]
-	ginkgo.By("setting up the StorageClass")
-	storageClass := csiDriver.GetDynamicProvisionStorageClass(storageClassParameters, volume.MountOptions, volume.ReclaimPolicy, volume.VolumeBindingMode, volume.AllowedTopologyValues, namespace.Name)
-	tsc := NewTestStorageClass(client, namespace, storageClass)
-	createdStorageClass := tsc.Create(ctx)
-	cleanupFuncs = append(cleanupFuncs, tsc.Cleanup)
+	tsc, cleanup := volume.CreateStorageClass(ctx, client, namespace, csiDriver, storageClassParameters)
+	cleanupFuncs = append(cleanupFuncs, cleanup)
 	ginkgo.By("setting up the PVC")
-	tpvc := NewTestPersistentVolumeClaim(client, namespace, volume.ClaimSize, volume.VolumeMode, volume.VolumeAccessMode, &createdStorageClass)
+	tpvc := NewTestPersistentVolumeClaim(client, namespace, volume.ClaimSize, volume.VolumeMode, volume.VolumeAccessMode, tsc.storageClass)
 	storageClassName := ""
 	if tpvc.storageClass != nil {
 		storageClassName = tpvc.storageClass.Name
@@ -265,6 +261,8 @@ func (volume *VolumeDetails) SetupDynamicPersistentVolumeClaim(ctx context.Conte
 		tsc, tscCleanup := volume.CreateStorageClass(ctx, client, namespace, csiDriver, storageClassParameters)
 		cleanupFuncs = append(cleanupFuncs, tscCleanup)
 		storageClass = tsc.storageClass
+	} else {
+		framework.ExpectNoError(volume.validateStorageClassFilesystem(storageClass, storageClassParameters))
 	}
 	ginkgo.By("setting up the PVC and PV")
 	var tpvc *TestPersistentVolumeClaim
@@ -314,10 +312,101 @@ func (volume *VolumeDetails) SetupPreProvisionedPersistentVolumeClaim(ctx contex
 
 func (volume *VolumeDetails) CreateStorageClass(ctx context.Context, client clientset.Interface, namespace *v1.Namespace, csiDriver driver.DynamicPVTestDriver, storageClassParameters map[string]string) (*TestStorageClass, func(context.Context)) {
 	ginkgo.By("setting up the StorageClass")
-	storageClass := csiDriver.GetDynamicProvisionStorageClass(storageClassParameters, volume.MountOptions, volume.ReclaimPolicy, volume.VolumeBindingMode, volume.AllowedTopologyValues, namespace.Name)
+	parameters, err := volume.dynamicStorageClassParameters(storageClassParameters)
+	framework.ExpectNoError(err)
+	storageClass := csiDriver.GetDynamicProvisionStorageClass(parameters, volume.MountOptions, volume.ReclaimPolicy, volume.VolumeBindingMode, volume.AllowedTopologyValues, namespace.Name)
 	tsc := NewTestStorageClass(client, namespace, storageClass)
 	tsc.Create(ctx)
 	return tsc, tsc.Cleanup
+}
+
+func isFilesystemParameter(key string) bool {
+	return strings.EqualFold(key, "fsType") || strings.EqualFold(key, "csi.storage.k8s.io/fstype")
+}
+
+func storageClassFilesystem(parameters map[string]string) (string, error) {
+	var fsType string
+	for key, value := range parameters {
+		value = strings.ToLower(strings.TrimSpace(value))
+		if !isFilesystemParameter(key) || value == "" {
+			continue
+		}
+		if fsType != "" && fsType != value {
+			return "", fmt.Errorf("conflicting StorageClass filesystem parameters: %q and %q", fsType, value)
+		}
+		fsType = value
+	}
+	return fsType, nil
+}
+
+func (volume *VolumeDetails) requestedFilesystem(parameters map[string]string) (string, error) {
+	fromClass, err := storageClassFilesystem(parameters)
+	if err != nil {
+		return "", err
+	}
+	fixture := strings.ToLower(strings.TrimSpace(volume.FSType))
+	if fixture == "" {
+		return fromClass, nil
+	}
+	if fromClass != "" && fixture != fromClass {
+		return "", fmt.Errorf("volume fixture filesystem %q conflicts with StorageClass filesystem %q", fixture, fromClass)
+	}
+	return fixture, nil
+}
+
+func (volume *VolumeDetails) dynamicStorageClassParameters(parameters map[string]string) (map[string]string, error) {
+	result := make(map[string]string, len(parameters))
+	maps.Copy(result, parameters)
+	if volume.VolumeMode == Block {
+		maps.DeleteFunc(result, func(key, _ string) bool { return isFilesystemParameter(key) })
+		return result, nil
+	}
+	fsType, err := volume.requestedFilesystem(parameters)
+	if err != nil {
+		return nil, err
+	}
+	key := "fsType"
+	for k := range result {
+		if strings.EqualFold(k, "csi.storage.k8s.io/fstype") {
+			key = "csi.storage.k8s.io/fstype"
+		}
+	}
+	maps.DeleteFunc(result, func(key, _ string) bool { return isFilesystemParameter(key) })
+	if fsType != "" {
+		result[key] = fsType
+	}
+	return result, nil
+}
+
+func (volume *VolumeDetails) validateStorageClassFilesystem(sc *storagev1.StorageClass, parameters map[string]string) error {
+	if volume.VolumeMode == Block {
+		return nil
+	}
+	expected, err := volume.requestedFilesystem(parameters)
+	if err != nil {
+		return err
+	}
+	actual, err := storageClassFilesystem(sc.Parameters)
+	if err != nil {
+		return fmt.Errorf("StorageClass %s: %w", sc.Name, err)
+	}
+	if expected != "" && expected != actual {
+		return fmt.Errorf("StorageClass %s has filesystem %q, want %q", sc.Name, actual, expected)
+	}
+	return nil
+}
+
+const mountFilesystemProgram = `$5 == mount { for (i = 7; i < NF; i++) if ($i == "-") { print $(i+1); break } }`
+
+func (pod PodDetails) withFilesystemCheck(volume VolumeDetails, fsType string) PodDetails {
+	if !pod.IsWindows && volume.VolumeMode != Block && fsType != "" {
+		quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'" }
+		pod.Cmd = fmt.Sprintf("mount=%s\nexpected=%s\n"+
+			"actual=$(awk -v mount=\"$mount\" '%s' /proc/self/mountinfo) || exit 1\n"+
+			"if [ \"$actual\" != \"$expected\" ]; then printf 'filesystem at %%s: got %%s, want %%s\\n' \"$mount\" \"$actual\" \"$expected\" >&2; exit 1; fi\n%s",
+			quote(volume.VolumeMount.MountPathGenerate+"1"), quote(fsType), mountFilesystemProgram, pod.Cmd)
+	}
+	return pod
 }
 
 func CreateVolumeSnapshotClass(client restclientset.Interface, namespace *v1.Namespace, parameters map[string]string, csiDriver driver.VolumeSnapshotTestDriver) (*TestVolumeSnapshotClass, func()) {

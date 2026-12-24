@@ -77,19 +77,37 @@ func (t *DynamicallyProvisionedAttachBatchTest) Run(ctx context.Context, client 
 		ch := make(chan error, numOfJobs)
 		var wg sync.WaitGroup
 
-		ginkgo.By("setting up the StorageClass")
 		volume := pod.Volumes[0]
-		storageClass := t.CSIDriver.GetDynamicProvisionStorageClass(driver.GetParameters(), volume.MountOptions, volume.ReclaimPolicy, volume.VolumeBindingMode, volume.AllowedTopologyValues, namespace.Name)
-		tsc := NewTestStorageClass(client, namespace, storageClass)
-		createdStorageClass := tsc.Create(ctx)
-		defer tsc.Cleanup(ctx)
+		parameters := driver.GetParameters()
+		tsc, cleanupStorageClass := volume.CreateStorageClass(ctx, client, namespace, t.CSIDriver, parameters)
+		defer cleanupStorageClass(ctx)
+
+		if !pod.IsWindows && volume.VolumeMode != Block && volume.FSType != "" {
+			func() {
+				ginkgo.By("checking the requested filesystem with the batch StorageClass")
+				volume.StorageClass = tsc.storageClass
+				probe := pod
+				probe.Volumes = []VolumeDetails{volume}
+				probe.Cmd = "true"
+				fsType, err := volume.requestedFilesystem(parameters)
+				framework.ExpectNoError(err)
+				probe = probe.withFilesystemCheck(volume, fsType)
+				tpod, cleanup := probe.SetupWithDynamicVolumes(ctx, client, namespace, t.CSIDriver, parameters)
+				for _, clean := range cleanup {
+					defer clean(ctx)
+				}
+				tpod.Create(ctx)
+				defer tpod.Cleanup(ctx)
+				tpod.WaitForSuccess(ctx)
+			}()
+		}
 
 		for range numOfJobs {
 			wg.Add(1)
 			go func() {
 				defer ginkgo.GinkgoRecover()
 				defer wg.Done()
-				tjob, cleanup := pod.SetupJob(ctx, client, namespace, &createdStorageClass)
+				tjob, cleanup := pod.SetupJob(ctx, client, namespace, tsc.storageClass)
 				// defer must be called here for resources not get removed before using them
 				for i := range cleanup {
 					defer cleanup[i](ctx)

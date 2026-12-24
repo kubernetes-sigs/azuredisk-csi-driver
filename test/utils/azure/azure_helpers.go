@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/diskclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/interfaceclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/resourcegroupclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/snapshotclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/sshpublickeyresourceclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/subnetclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachineclient"
@@ -43,6 +44,7 @@ type Client struct {
 	subnetsClient       subnetclient.Interface
 	vnetClient          virtualnetworkclient.Interface
 	disksClient         diskclient.Interface
+	snapshotsClient     snapshotclient.Interface
 	sshPublicKeysClient sshpublickeyresourceclient.Interface
 }
 
@@ -82,11 +84,16 @@ func GetAzureClient(cloud, subscriptionID, clientID, tenantID, clientSecret, aad
 		subnetsClient:       factory.GetSubnetClient(),
 		vnetClient:          factory.GetVirtualNetworkClient(),
 		disksClient:         factory.GetDiskClient(),
+		snapshotsClient:     factory.GetSnapshotClient(),
 		sshPublicKeysClient: factory.GetSSHPublicKeyResourceClient(),
 	}, nil
 }
 func (az *Client) GetAzureDisksClient() (diskclient.Interface, error) {
 	return az.disksClient, nil
+}
+
+func (az *Client) GetAzureSnapshotsClient() snapshotclient.Interface {
+	return az.snapshotsClient
 }
 
 func (az *Client) EnsureSSHPublicKey(ctx context.Context, resourceGroupName, location, keyName string) (publicKey string, err error) {

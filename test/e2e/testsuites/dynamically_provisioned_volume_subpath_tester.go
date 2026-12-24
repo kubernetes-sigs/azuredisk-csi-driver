@@ -47,5 +47,6 @@ func (t *DynamicallyProvisionedVolumeSubpathTester) Run(ctx context.Context, cli
 		defer tpod.Cleanup(ctx)
 		ginkgo.By("checking that the pods command exits with no error")
 		tpod.WaitForSuccess(ctx)
+		tpod.verifyAzureDiskProperties(ctx, t.StorageClassParameters)
 	}
 }

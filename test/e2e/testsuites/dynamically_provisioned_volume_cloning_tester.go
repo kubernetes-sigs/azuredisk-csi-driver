@@ -54,6 +54,7 @@ func (t *DynamicallyProvisionedVolumeCloningTest) Run(ctx context.Context, clien
 	defer tpod.Cleanup(ctx)
 	ginkgo.By("checking that the pod's command exits with no error")
 	tpod.WaitForSuccess(ctx)
+	tpod.verifyAzureDiskProperties(ctx, t.StorageClassParameters)
 	ginkgo.By("sleep 60s and then clone volume")
 	time.Sleep(60 * time.Second)
 
@@ -80,4 +81,5 @@ func (t *DynamicallyProvisionedVolumeCloningTest) Run(ctx context.Context, clien
 	defer tpod.Cleanup(ctx)
 	ginkgo.By("checking that the pod's command exits with no error")
 	tpod.WaitForSuccess(ctx)
+	tpod.verifyAzureDiskProperties(ctx, t.StorageClassParameters)
 }

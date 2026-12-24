@@ -100,6 +100,17 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 	})
 
 	testDriver = driver.InitAzureDiskDriver()
+	ginkgo.It("should allow only one pod at a time to use a ReadWriteOncePod claim [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+		skipIfUsingInTreeVolumePlugin()
+		skipIfTestingInWindowsCluster()
+
+		volume := t.normalizeVolume(testsuites.VolumeDetails{
+			ClaimSize:        "10Gi",
+			VolumeAccessMode: v1.ReadWriteOncePod,
+		}, isMultiZone)
+		testsuites.VerifyReadWriteOncePod(ctx, cs, ns, testDriver, volume)
+	})
+
 	ginkgo.It("should create a volume on demand with mount options [kubernetes.io/azure-disk] [disk.csi.azure.com] [Windows]", func(ctx ginkgo.SpecContext) {
 		pvcSize := "10Gi"
 		if isMultiZone {
@@ -571,7 +582,6 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 			PodWithClonedVolume: podWithClonedVolume,
 			StorageClassParameters: map[string]string{
 				"skuName": "Standard_LRS",
-				"fsType":  "xfs",
 			},
 		}
 		test.Run(ctx, cs, ns)
@@ -613,13 +623,11 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 			ClonedVolumeSize:    clonedVolumeSize,
 			StorageClassParameters: map[string]string{
 				"skuName": "Standard_LRS",
-				"fsType":  "xfs",
 			},
 		}
 		if !isUsingInTreeVolumePlugin && supportsZRS {
 			test.StorageClassParameters = map[string]string{
 				"skuName":             "StandardSSD_ZRS",
-				"fsType":              "xfs",
 				"networkAccessPolicy": "DenyAll",
 				"PublicNetworkAccess": "Disabled",
 			}
@@ -979,15 +987,15 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 
 		test := testsuites.DynamicallyProvisionedResizeVolumeTest{
 			CSIDriver:              testDriver,
-			Volume:                 volume,
 			Pod:                    pod,
 			ResizeOffline:          true,
 			StorageClassParameters: map[string]string{"skuName": "Standard_LRS"},
 		}
-		if !isUsingInTreeVolumePlugin && supportsZRS {
-			test.StorageClassParameters = map[string]string{
-				"skuName": "StandardSSD_ZRS",
-				"fsType":  "btrfs",
+		if supportsZRS && !isAzureStackCloud {
+			test.StorageClassParameters["skuName"] = "StandardSSD_ZRS"
+			if !isWindowsCluster {
+				test.StorageClassParameters["fsType"] = "btrfs"
+				test.Pod.Volumes[0].MountOptions = nil
 			}
 		}
 		test.Run(ctx, cs, ns)
@@ -1025,7 +1033,6 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 
 		test := testsuites.DynamicallyProvisionedResizeVolumeTest{
 			CSIDriver:              testDriver,
-			Volume:                 volume,
 			Pod:                    pod,
 			ResizeOffline:          false,
 			StorageClassParameters: map[string]string{"skuName": "Standard_LRS"},
@@ -1035,38 +1042,25 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 
 	ginkgo.It("should create a block volume on demand and dynamically resize it without detaching [disk.csi.azure.com] ", func(ctx ginkgo.SpecContext) {
 		skipIfUsingInTreeVolumePlugin()
+		skipIfTestingInWindowsCluster()
 
-		//Subscription must be registered for LiveResize
+		// Subscription must be registered for LiveResize.
 		volume := testsuites.VolumeDetails{
 			ClaimSize: "10Gi",
 			VolumeMount: testsuites.VolumeMountDetails{
 				NameGenerate:      "test-volume-",
-				MountPathGenerate: "/mnt/test-",
+				MountPathGenerate: "/dev/test-disk-",
 			},
 			VolumeAccessMode: v1.ReadWriteOnce,
 			VolumeMode:       testsuites.Block,
 		}
 		pod := testsuites.PodDetails{
-			Cmd: convertToPowershellorCmdCommandIfNecessary("while true; do echo $(date -u) >> /mnt/test-1/data; sleep 3600; done"),
-			Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{
-				{
-					ClaimSize: volume.ClaimSize,
-					MountOptions: []string{
-						"barrier=1",
-						"acl",
-					},
-					VolumeMount:      volume.VolumeMount,
-					VolumeAccessMode: v1.ReadWriteOnce,
-				},
-			}, isMultiZone),
-			IsWindows:    isWindowsCluster,
-			WinServerVer: winServerVer,
-			UseCMD:       false,
+			Cmd:     "while true; do sleep 3600; done",
+			Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{volume}, isMultiZone),
 		}
 
 		test := testsuites.DynamicallyProvisionedResizeVolumeTest{
 			CSIDriver:              testDriver,
-			Volume:                 volume,
 			Pod:                    pod,
 			ResizeOffline:          false,
 			StorageClassParameters: map[string]string{"skuName": "Standard_LRS"},
@@ -1359,9 +1353,19 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 		skipIfUsingInTreeVolumePlugin()
 		skipIfOnAzureStackCloud()
 		skipIfTestingInWindowsCluster()
+		const readAheadKiB = "768"
 		pods := []testsuites.PodDetails{
 			{
-				Cmd: convertToPowershellorCmdCommandIfNecessary("echo 'hello world' > /mnt/test-1/data && grep 'hello world' /mnt/test-1/data"),
+				Cmd: `set -e
+echo 'hello world' > /mnt/test-1/data
+grep 'hello world' /mnt/test-1/data
+device=$(awk '$5 == "/mnt/test-1" { print $3; exit }' /proc/self/mountinfo)
+[ -n "$device" ] || { echo "No block device found for /mnt/test-1"; exit 1; }
+devicePath=$(readlink -f "/sys/dev/block/$device")
+if [ -f "$devicePath/partition" ]; then devicePath=${devicePath%/*}; fi
+actual=$(cat "$devicePath/queue/read_ahead_kb")
+echo "read_ahead_kb=$actual; expected ` + readAheadKiB + `"
+[ "$actual" = "` + readAheadKiB + `" ]`,
 				Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{
 					{
 						ClaimSize: "10Gi",
@@ -1390,7 +1394,7 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 				"device-setting/queue/scheduler":      "none",
 				"device-setting/device/queue_depth":   "17",
 				"device-setting/queue/nr_requests":    "44",
-				"device-setting/queue/read_ahead_kb":  "256",
+				"device-setting/queue/read_ahead_kb":  readAheadKiB,
 				"device-setting/queue/wbt_lat_usec":   "0",
 				"device-setting/queue/rotational":     "0",
 			},
@@ -1439,6 +1443,9 @@ func (t *dynamicProvisioningTestSuite) normalizeVolumes(volumes []testsuites.Vol
 }
 
 func (t *dynamicProvisioningTestSuite) normalizeVolume(volume testsuites.VolumeDetails, isMultiZone bool) testsuites.VolumeDetails {
+	if isWindowsCluster && volume.FSType != "" && volume.VolumeMode != testsuites.Block {
+		volume.FSType = getFSType(true)
+	}
 	driverName := os.Getenv(driver.AzureDriverNameVar)
 	switch driverName {
 	case "kubernetes.io/azure-disk":

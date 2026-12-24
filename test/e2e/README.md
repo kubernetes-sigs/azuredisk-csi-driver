@@ -18,6 +18,10 @@ make e2e-test
 go test -v -timeout=0 ./test/e2e -ginkgo.noColor -ginkgo.v -ginkgo.focus="deployment"
 ```
 
+For the Linux CSI check that a `ReadWriteOncePod` claim can be used by only one pod at a time, use `-ginkgo.focus="only one pod at a time"`.
+
+The disk property checks in the basic performance, subpath, and applicable clone scenarios require Azure read access to the provisioned disks. The Linux advanced performance scenario checks the mounted device's read-ahead setting and requires driver performance optimization to be enabled.
+
  - testing against in-tree volume driver
 ```console
 export AZURE_STORAGE_DRIVER="kubernetes.io/azure-disk"
