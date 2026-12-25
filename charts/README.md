@@ -161,6 +161,7 @@ The following table lists the configurable parameters of the latest Azure Disk C
 | `controller.otelTracing.otelExporterEndpoint`     | opentelemetry-compatible endpoint where traces are sent          | `"http://localhost:4317"`                                |
 | `controller.trafficManagerPort`                   | default [traffic manager proxy](https://github.com/Azure/aks-traffic-manager) port number          | `7788`
 | `controller.replicas`                             | the replicas of csi-azuredisk-controller                   | `2`                                                            |
+| `controller.strategy`                             | optional Deployment strategy override for the controller (empty uses the Kubernetes default RollingUpdate behavior) | `{}` |
 | `controller.metricsPort`                          | metrics port of csi-azuredisk-controller                   | `29604`                                                        |
 | `controller.livenessProbe.healthPort`             | health check port for liveness probe                       | `29602` |
 | `controller.runOnMaster`                          | run csi-azuredisk-controller on master node(deprecated on k8s 1.25+)                | `false`                                                        |
