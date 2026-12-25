@@ -17,15 +17,82 @@ limitations under the License.
 package testsuites
 
 import (
+	"errors"
 	"maps"
+	"net/http"
 	"testing"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"go.uber.org/mock/gomock"
 	v1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/diskclient/mock_diskclient"
 
 	"sigs.k8s.io/azuredisk-csi-driver/test/e2e/driver"
 )
+
+func TestAttachmentLimitRejection(t *testing.T) {
+	const reason = "exceed max volume count"
+	for _, tt := range []struct {
+		name    string
+		status  v1.ConditionStatus
+		reason  string
+		message string
+		want    bool
+	}{
+		{"limit", v1.ConditionFalse, v1.PodReasonUnschedulable, "1 node(s) exceed max volume count", true},
+		{"other scheduler predicate", v1.ConditionFalse, v1.PodReasonUnschedulable, "1 node(s) didn't match Pod's node affinity/selector", false},
+		{"scheduler error", v1.ConditionFalse, "SchedulerError", reason, false},
+		{"scheduled", v1.ConditionTrue, v1.PodReasonUnschedulable, reason, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &v1.Pod{Status: v1.PodStatus{Conditions: []v1.PodCondition{{
+				Type: v1.PodScheduled, Status: tt.status, Reason: tt.reason, Message: tt.message,
+			}}}}
+			if got := hasSchedulingRejection(pod, reason); got != tt.want {
+				t.Fatalf("volume limit rejection = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCleanupUnboundClaim(t *testing.T) {
+	ns := &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "test"}}
+	pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "unbound", Namespace: ns.Name}}
+	client := fake.NewSimpleClientset(pvc)
+	claim := &TestPersistentVolumeClaim{client: client, namespace: ns, persistentVolumeClaim: pvc}
+	claim.Cleanup(t.Context())
+	for _, action := range client.Actions() {
+		if action.GetResource().Resource != "persistentvolumeclaims" {
+			t.Fatalf("unbound claim cleanup touched %s", action.GetResource().Resource)
+		}
+	}
+	if _, err := client.CoreV1().PersistentVolumeClaims(ns.Name).Get(t.Context(), pvc.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("cleanup did not remove the unbound claim: %v", err)
+	}
+	claim.Cleanup(t.Context()) // An already deleted claim is also safe to clean up.
+}
+
+func TestWaitForAzureDiskDeletion(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			disks := mock_diskclient.NewMockInterface(gomock.NewController(t))
+			response := &azcore.ResponseError{StatusCode: status}
+			disks.EXPECT().Get(gomock.Any(), "group", "disk").Return(nil, response)
+			err := waitForAzureDiskDeletion(t.Context(), disks, "group", "disk")
+			if status == http.StatusNotFound && err != nil {
+				t.Fatalf("disk absence should pass: %v", err)
+			}
+			if status == http.StatusForbidden && !errors.Is(err, response) {
+				t.Fatalf("permission failure must not count as disk absence: %v", err)
+			}
+		})
+	}
+}
 
 func TestDestinationRestoreVolumes(t *testing.T) {
 	const namespace = "azuredisk-restore-test"

@@ -100,6 +100,40 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 	})
 
 	testDriver = driver.InitAzureDiskDriver()
+	for _, mode := range []storagev1.VolumeBindingMode{storagev1.VolumeBindingImmediate, storagev1.VolumeBindingWaitForFirstConsumer} {
+		ginkgo.It(fmt.Sprintf("should verify %s binding and CSI node registration [disk.csi.azure.com]", mode), func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			testsuites.VerifyBindingAndRegistration(ctx, cs, ns, testDriver, location, mode)
+		})
+	}
+	if !isMultiZone {
+		ginkgo.It("should reject unsatisfiable WaitForFirstConsumer topology [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			testsuites.VerifyUnsatisfiableBinding(ctx, cs, ns, testDriver)
+		})
+		ginkgo.It("should reject filesystem ReadWriteMany for a shared disk [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfOnAzureStackCloud()
+			testsuites.VerifyUnsupportedFilesystemRWX(ctx, cs, ns, testDriver)
+		})
+		ginkgo.It("should preserve data across a container restart and garbage-collect a generic ephemeral PVC [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			testsuites.VerifyGenericEphemeralVolume(ctx, cs, ns, testDriver)
+		})
+		ginkgo.It("should preserve raw block data after reattach, clone and snapshot restore [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			parameters := map[string]string{"skuName": "StandardSSD_LRS"}
+			if supportsZRS {
+				parameters["skuName"] = "StandardSSD_ZRS"
+			}
+			testsuites.VerifyRawBlockCopies(ctx, cs, snapshotrcs, ns, testDriver, parameters)
+		})
+	}
 	ginkgo.It("should allow only one pod at a time to use a ReadWriteOncePod claim [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
 		skipIfUsingInTreeVolumePlugin()
 		skipIfTestingInWindowsCluster()
@@ -110,6 +144,44 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 		}, isMultiZone)
 		testsuites.VerifyReadWriteOncePod(ctx, cs, ns, testDriver, volume)
 	})
+
+	if !isMultiZone {
+		ginkgo.It("should verify effective provisioning settings and reject invalid parameters [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			if driver.QADEnabled() {
+				ginkgo.Skip("requires controller-driven attachment and unmodified StorageClass defaults")
+			}
+			if location == "" {
+				ginkgo.Fail("cluster region is not configured")
+			}
+			testsuites.VerifyProvisioningParameters(ctx, cs, ns, testDriver, location)
+		})
+
+		ginkgo.It("should read and remount a volume shared read-only with a pod on the same node [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			if driver.QADEnabled() {
+				ginkgo.Skip("requires controller-driven attachment")
+			}
+			testsuites.VerifyCollocatedReadOnlyMount(ctx, cs, ns, testDriver, testsuites.VolumeDetails{
+				ClaimSize: "10Gi", VolumeAccessMode: v1.ReadWriteOnce,
+			})
+		})
+	} else {
+		ginkgo.It("should provision a zonal disk in the first consumer's zone [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			if driver.QADEnabled() {
+				ginkgo.Skip("requires controller-driven attachment")
+			}
+			testsuites.VerifyZonalProvisioning(ctx, cs, ns, testDriver, t.normalizeVolume(testsuites.VolumeDetails{
+				ClaimSize: "10Gi", VolumeAccessMode: v1.ReadWriteOnce,
+			}, true), location)
+		})
+	}
 
 	ginkgo.It("should create a volume on demand with mount options [kubernetes.io/azure-disk] [disk.csi.azure.com] [Windows]", func(ctx ginkgo.SpecContext) {
 		pvcSize := "10Gi"
@@ -543,9 +615,10 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 			},
 		}, isMultiZone)
 		test := testsuites.DynamicallyProvisionedReclaimPolicyTest{
-			CSIDriver: testDriver,
-			Volumes:   volumes,
-			Azuredisk: azurediskDriver,
+			CSIDriver:          testDriver,
+			Volumes:            volumes,
+			Azuredisk:          azurediskDriver,
+			VerifyRetainedData: !isWindowsCluster,
 		}
 		test.Run(ctx, cs, ns)
 	})
@@ -691,7 +764,11 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 
 		pods := []testsuites.PodDetails{
 			{
-				Cmd: "dd if=/dev/zero of=/dev/xvda bs=1024k count=100 && echo 'hello world' > /mnt/test-1/data && grep 'hello world' /mnt/test-1/data",
+				Cmd: `set -eu
+					test -b /dev/xvda
+					printf 'mixed-block-marker' | dd of=/dev/xvda bs=4096 conv=fsync
+					echo 'hello world' > /mnt/test-1/data
+					sync`,
 				Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{
 					{
 						FSType:    "ext4",
@@ -716,15 +793,11 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 				}, isMultiZone),
 			},
 		}
-		test := testsuites.DynamicallyProvisionedCmdVolumeTest{
-			CSIDriver:              testDriver,
-			Pods:                   pods,
-			StorageClassParameters: map[string]string{"skuName": "Premium_LRS"},
-		}
+		parameters := map[string]string{"skuName": "Premium_LRS"}
 		if !isUsingInTreeVolumePlugin && supportsZRS {
-			test.StorageClassParameters = map[string]string{"skuName": "StandardSSD_ZRS"}
+			parameters["skuName"] = "StandardSSD_ZRS"
 		}
-		test.Run(ctx, cs, ns)
+		testsuites.VerifyMixedVolumePersistence(ctx, cs, ns, testDriver, pods[0], parameters)
 	})
 
 	ginkgo.It("should create a pod, write and read to it, take a volume snapshot, and create another pod from the snapshot [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
@@ -1229,7 +1302,7 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 		test.Run(ctx, cs, ns)
 	})
 
-	ginkgo.It("Should test pod failover with cordoning a node using ZRS", func(ctx ginkgo.SpecContext) {
+	ginkgo.It("should move a ZRS workload to a different availability zone", func(ctx ginkgo.SpecContext) {
 		skipIfUsingInTreeVolumePlugin()
 		skipIfNotZRSSupported()
 		skipIfTestingInWindowsCluster()
@@ -1269,6 +1342,7 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 		storageClassParameters := map[string]string{"skuName": "StandardSSD_ZRS"}
 
 		test := testsuites.PodFailover{
+			CrossZone: true,
 			CSIDriver: testDriver,
 			Pod:       pod,
 			Volume:    volume,
@@ -1403,35 +1477,14 @@ echo "read_ahead_kb=$actual; expected ` + readAheadKiB + `"
 		test.Run(ctx, cs, ns)
 	})
 
-	ginkgo.It("should succeed without MaximumDataDisksExceeded", func(ctx ginkgo.SpecContext) {
-		// there's cleanup issue of PVs with this test in the Windows with hostprocess, skip it for now
-		skipIfTestingInWindowsCluster()
-		skipIfOnAzureStackCloud()
-		skipIfUsingInTreeVolumePlugin()
-		pods := []testsuites.PodDetails{
-			{
-				Cmd: convertToPowershellorCmdCommandIfNecessary("echo 'Data for pod $HOSTNAME' > /mnt/test-1/data && sleep 30"),
-				Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{
-					{
-						FSType:    "ext3",
-						ClaimSize: "1Gi",
-						VolumeMount: testsuites.VolumeMountDetails{
-							NameGenerate:      "test-volume-",
-							MountPathGenerate: "/mnt/test-",
-						},
-						VolumeAccessMode: v1.ReadWriteOnce,
-					},
-				}, isMultiZone),
-				IsWindows:    isWindowsCluster,
-				WinServerVer: winServerVer,
-			},
-		}
-		test := testsuites.DynamicallyProvisionedAttachBatchTest{
-			CSIDriver: testDriver,
-			Pods:      pods,
-		}
-		test.Run(ctx, cs, ns)
-	})
+	if !isMultiZone {
+		ginkgo.It("should enforce the advertised CSI attachment limit and schedule after a slot is freed [disk.csi.azure.com]", ginkgo.Serial, func(ctx ginkgo.SpecContext) {
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			skipIfUsingInTreeVolumePlugin()
+			testsuites.VerifyAttachmentLimit(ctx, cs, ns, testDriver)
+		})
+	}
 }
 
 // Normalize volumes by adding allowed topology values and WaitForFirstConsumer binding mode if we are testing in a multi-az cluster

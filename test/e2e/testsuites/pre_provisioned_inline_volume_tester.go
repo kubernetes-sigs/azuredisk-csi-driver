@@ -38,16 +38,13 @@ type PreProvisionedInlineVolumeTest struct {
 
 func (t *PreProvisionedInlineVolumeTest) Run(ctx context.Context, client clientset.Interface, namespace *v1.Namespace) {
 	for _, pod := range t.Pods {
-		tpod, cleanup := pod.SetupWithInlineVolumes(client, namespace, t.DiskURI, t.ReadOnly)
-		// defer must be called here for resources not get removed before using them
-		for i := range cleanup {
-			defer cleanup[i](ctx)
-		}
-
-		ginkgo.By("deploying the pod")
-		tpod.Create(ctx)
-		defer tpod.Cleanup(ctx)
-		ginkgo.By("checking that the pod's command exits with no error")
-		tpod.WaitForSuccess(ctx)
+		func() {
+			tpod, _ := pod.SetupWithInlineVolumes(client, namespace, t.DiskURI, t.ReadOnly)
+			ginkgo.By("deploying the pod")
+			tpod.Create(ctx)
+			defer removeBaselinePod(ctx, tpod)
+			ginkgo.By("checking that the pod's command exits with no error")
+			tpod.WaitForSuccess(ctx)
+		}()
 	}
 }

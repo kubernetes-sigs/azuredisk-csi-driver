@@ -20,8 +20,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	compute "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
 	network "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v9"
@@ -34,12 +36,14 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/sshpublickeyresourceclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/subnetclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachineclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachinescalesetvmclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualnetworkclient"
 )
 
 type Client struct {
 	groupsClient        resourcegroupclient.Interface
 	vmClient            virtualmachineclient.Interface
+	vmssVMClient        virtualmachinescalesetvmclient.Interface
 	nicClient           interfaceclient.Interface
 	subnetsClient       subnetclient.Interface
 	vnetClient          virtualnetworkclient.Interface
@@ -80,6 +84,7 @@ func GetAzureClient(cloud, subscriptionID, clientID, tenantID, clientSecret, aad
 	return &Client{
 		groupsClient:        factory.GetResourceGroupClient(),
 		vmClient:            factory.GetVirtualMachineClient(),
+		vmssVMClient:        factory.GetVirtualMachineScaleSetVMClient(),
 		nicClient:           factory.GetInterfaceClient(),
 		subnetsClient:       factory.GetSubnetClient(),
 		vnetClient:          factory.GetVirtualNetworkClient(),
@@ -90,6 +95,41 @@ func GetAzureClient(cloud, subscriptionID, clientID, tenantID, clientSecret, aad
 }
 func (az *Client) GetAzureDisksClient() (diskclient.Interface, error) {
 	return az.disksClient, nil
+}
+
+// AttachedDiskCaching reads the cache setting from the VM attachment, not the disk or PV.
+func (az *Client) AttachedDiskCaching(ctx context.Context, providerID, diskID string) (compute.CachingTypes, error) {
+	id, err := arm.ParseResourceID(strings.TrimPrefix(providerID, "azure://"))
+	if err != nil {
+		return "", err
+	}
+	var profile *compute.StorageProfile
+	if id.Parent != nil && strings.EqualFold(id.Parent.ResourceType.String(), "Microsoft.Compute/virtualMachineScaleSets") {
+		vm, err := az.vmssVMClient.Get(ctx, id.ResourceGroupName, id.Parent.Name, id.Name)
+		if err != nil {
+			return "", err
+		}
+		if vm.Properties != nil {
+			profile = vm.Properties.StorageProfile
+		}
+	} else {
+		vm, err := az.vmClient.Get(ctx, id.ResourceGroupName, id.Name, nil)
+		if err != nil {
+			return "", err
+		}
+		if vm.Properties != nil {
+			profile = vm.Properties.StorageProfile
+		}
+	}
+	if profile != nil {
+		for _, disk := range profile.DataDisks {
+			if disk != nil && disk.ManagedDisk != nil && disk.ManagedDisk.ID != nil &&
+				strings.EqualFold(*disk.ManagedDisk.ID, diskID) && disk.Caching != nil {
+				return *disk.Caching, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("disk %s has no reported caching mode on %s", diskID, providerID)
 }
 
 func (az *Client) GetAzureSnapshotsClient() snapshotclient.Interface {

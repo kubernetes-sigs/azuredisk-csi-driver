@@ -18,7 +18,6 @@ package testsuites
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -32,7 +31,6 @@ import (
 	"github.com/onsi/gomega"
 
 	apps "k8s.io/api/apps/v1"
-	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
@@ -279,27 +277,35 @@ func (t *TestPersistentVolumeClaim) ValidateProvisionedPersistentVolume(ctx cont
 	ginkgo.By("validating provisioned PV")
 	t.persistentVolume, err = t.client.CoreV1().PersistentVolumes().Get(ctx, t.persistentVolumeClaim.Spec.VolumeName, metav1.GetOptions{})
 	framework.ExpectNoError(err)
+	t.validateProvisionedPersistentVolume(t.persistentVolumeClaim, t.persistentVolume)
+}
 
+func (t *TestPersistentVolumeClaim) validateProvisionedPersistentVolume(claim *v1.PersistentVolumeClaim, pv *v1.PersistentVolume) {
 	// Check sizes
 	expectedCapacity := t.requestedPersistentVolumeClaim.Spec.Resources.Requests[v1.ResourceName(v1.ResourceStorage)]
-	claimCapacity := t.persistentVolumeClaim.Spec.Resources.Requests[v1.ResourceName(v1.ResourceStorage)]
+	claimCapacity := claim.Spec.Resources.Requests[v1.ResourceName(v1.ResourceStorage)]
 	gomega.Expect(claimCapacity.Value()).To(gomega.Equal(expectedCapacity.Value()), "claimCapacity is not equal to requestedCapacity")
 
-	pvCapacity := t.persistentVolume.Spec.Capacity[v1.ResourceName(v1.ResourceStorage)]
+	pvCapacity := pv.Spec.Capacity[v1.ResourceName(v1.ResourceStorage)]
 	gomega.Expect(pvCapacity.Value()).To(gomega.Equal(expectedCapacity.Value()), "pvCapacity is not equal to requestedCapacity")
 
 	// Check PV properties
 	ginkgo.By("checking the PV")
 	expectedAccessModes := t.requestedPersistentVolumeClaim.Spec.AccessModes
-	gomega.Expect(t.persistentVolume.Spec.AccessModes).To(gomega.Equal(expectedAccessModes))
-	gomega.Expect(t.persistentVolume.Spec.ClaimRef.Name).To(gomega.Equal(t.persistentVolumeClaim.ObjectMeta.Name))
-	gomega.Expect(t.persistentVolume.Spec.ClaimRef.Namespace).To(gomega.Equal(t.persistentVolumeClaim.ObjectMeta.Namespace))
+	gomega.Expect(pv.Spec.AccessModes).To(gomega.Equal(expectedAccessModes))
+	gomega.Expect(pv.Spec.ClaimRef).NotTo(gomega.BeNil())
+	gomega.Expect(pv.Spec.ClaimRef.Name).To(gomega.Equal(claim.Name))
+	gomega.Expect(pv.Spec.ClaimRef.Namespace).To(gomega.Equal(claim.Namespace))
 	// If storageClass is nil, PV was pre-provisioned with these values already set
 	if t.storageClass != nil {
-		gomega.Expect(t.persistentVolume.Spec.PersistentVolumeReclaimPolicy).To(gomega.Equal(*t.storageClass.ReclaimPolicy))
-		gomega.Expect(t.persistentVolume.Spec.MountOptions).To(gomega.Equal(t.storageClass.MountOptions))
+		gomega.Expect(pv.Spec.PersistentVolumeReclaimPolicy).To(gomega.Equal(*t.storageClass.ReclaimPolicy))
+		gomega.Expect(pv.Spec.MountOptions).To(gomega.Equal(t.storageClass.MountOptions))
 		if *t.storageClass.VolumeBindingMode == storagev1.VolumeBindingWaitForFirstConsumer {
-			gomega.Expect(t.persistentVolume.Spec.NodeAffinity.Required.NodeSelectorTerms[0].MatchExpressions[0].Values).
+			gomega.Expect(pv.Spec.NodeAffinity).NotTo(gomega.BeNil())
+			gomega.Expect(pv.Spec.NodeAffinity.Required).NotTo(gomega.BeNil())
+			gomega.Expect(pv.Spec.NodeAffinity.Required.NodeSelectorTerms).NotTo(gomega.BeEmpty())
+			gomega.Expect(pv.Spec.NodeAffinity.Required.NodeSelectorTerms[0].MatchExpressions).NotTo(gomega.BeEmpty())
+			gomega.Expect(pv.Spec.NodeAffinity.Required.NodeSelectorTerms[0].MatchExpressions[0].Values).
 				To(gomega.HaveLen(1))
 		}
 	}
@@ -354,31 +360,38 @@ func generatePVC(namespace, storageClassName, name, claimSize string, volumeMode
 }
 
 func (t *TestPersistentVolumeClaim) Cleanup(ctx context.Context) {
-	// Since PV is created after pod creation when the volume binding mode is WaitForFirstConsumer,
-	// we need to populate fields such as PVC and PV info in TestPersistentVolumeClaim, and valid it
-	if t.storageClass != nil && *t.storageClass.VolumeBindingMode == storagev1.VolumeBindingWaitForFirstConsumer {
-		var err error
-		t.persistentVolumeClaim, err = t.client.CoreV1().PersistentVolumeClaims(t.namespace.Name).Get(ctx, t.persistentVolumeClaim.Name, metav1.GetOptions{})
-		framework.ExpectNoError(err)
-		t.ValidateProvisionedPersistentVolume(ctx)
+	name := t.persistentVolumeClaim.Name
+	claim, err := t.client.CoreV1().PersistentVolumeClaims(t.namespace.Name).Get(ctx, name, metav1.GetOptions{})
+	if apierrs.IsNotFound(err) {
+		return
 	}
-	framework.Logf("deleting PVC %q/%q", t.namespace.Name, t.persistentVolumeClaim.Name)
-	err := e2epv.DeletePersistentVolumeClaim(ctx, t.client, t.persistentVolumeClaim.Name, t.namespace.Name)
 	framework.ExpectNoError(err)
+	var pv *v1.PersistentVolume
+	if claim.Spec.VolumeName != "" {
+		pv, err = t.client.CoreV1().PersistentVolumes().Get(ctx, claim.Spec.VolumeName, metav1.GetOptions{})
+		if !apierrs.IsNotFound(err) {
+			framework.ExpectNoError(err)
+		}
+	}
+	framework.Logf("deleting PVC %q/%q", t.namespace.Name, name)
+	framework.ExpectNoError(e2epv.DeletePersistentVolumeClaim(ctx, t.client, name, t.namespace.Name))
 	// Wait for the PV to get deleted if reclaim policy is Delete. (If it's
 	// Retain, there's no use waiting because the PV won't be auto-deleted and
 	// it's expected for the caller to do it.) Technically, the first few delete
 	// attempts may fail, as the volume is still attached to a node because
 	// kubelet is slowly cleaning up the previous pod, however it should succeed
 	// in a couple of minutes.
-	if t.persistentVolume.Spec.PersistentVolumeReclaimPolicy == v1.PersistentVolumeReclaimDelete {
-		ginkgo.By(fmt.Sprintf("waiting for claim's PV %q to be deleted", t.persistentVolume.Name))
-		err := e2epv.WaitForPersistentVolumeDeleted(ctx, t.client, t.persistentVolume.Name, 5*time.Second, 20*time.Minute)
+	if pv != nil && pv.Spec.PersistentVolumeReclaimPolicy == v1.PersistentVolumeReclaimDelete {
+		ginkgo.By(fmt.Sprintf("waiting for claim's PV %q to be deleted", pv.Name))
+		err := e2epv.WaitForPersistentVolumeDeleted(ctx, t.client, pv.Name, 5*time.Second, 20*time.Minute)
 		framework.ExpectNoError(err)
 	}
 	// Wait for the PVC to be deleted
-	err = waitForPersistentVolumeClaimDeleted(ctx, t.client, t.namespace.Name, t.persistentVolumeClaim.Name, 5*time.Second, 5*time.Minute)
+	err = waitForPersistentVolumeClaimDeleted(ctx, t.client, t.namespace.Name, name, 5*time.Second, 5*time.Minute)
 	framework.ExpectNoError(err)
+	if pv != nil && t.storageClass != nil && ptr.Deref(t.storageClass.VolumeBindingMode, "") == storagev1.VolumeBindingWaitForFirstConsumer {
+		t.validateProvisionedPersistentVolume(claim, pv)
+	}
 }
 
 func (t *TestPersistentVolumeClaim) ReclaimPolicy() v1.PersistentVolumeReclaimPolicy {
@@ -774,166 +787,6 @@ func waitForStatefulSetComplete(ctx context.Context, cs clientset.Interface, ns 
 	})
 
 	return err
-}
-
-type TestJob struct {
-	client    clientset.Interface
-	job       *batchv1.Job
-	namespace *v1.Namespace
-}
-
-func NewTestJob(c clientset.Interface, ns *v1.Namespace, ttlSecondsAfterFinished *int32, command string, pvc *v1.PersistentVolumeClaim, volumeName, mountPath string, readOnly, isWindows, useCMD, useAntiAffinity bool, winServerVer string) *TestJob {
-	generateName := "azuredisk-volume-tester-"
-	selectorValue := fmt.Sprintf("%s%d", generateName, rand.Int())
-
-	volumeMounts := make([]v1.VolumeMount, 0)
-	volumeDevices := make([]v1.VolumeDevice, 0)
-
-	if pvc.Spec.VolumeMode == nil || *pvc.Spec.VolumeMode == v1.PersistentVolumeFilesystem {
-		volumeMounts = []v1.VolumeMount{
-			{
-				Name:      volumeName,
-				MountPath: mountPath,
-				ReadOnly:  readOnly,
-			},
-		}
-	} else {
-		volumeDevices = []v1.VolumeDevice{
-			{
-				Name:       volumeName,
-				DevicePath: mountPath,
-			},
-		}
-	}
-
-	testJob := &TestJob{
-		client:    c,
-		namespace: ns,
-		job: &batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{
-				GenerateName: generateName,
-			},
-			Spec: batchv1.JobSpec{
-				Template: v1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{
-						Labels: map[string]string{"app": selectorValue},
-					},
-					Spec: v1.PodSpec{
-						NodeSelector: map[string]string{"kubernetes.io/os": "linux"},
-						Containers: []v1.Container{
-							{
-								Name:          "volume-tester",
-								Image:         imageutils.GetE2EImage(imageutils.BusyBox),
-								Command:       []string{"/bin/sh"},
-								Args:          []string{"-c", command},
-								VolumeMounts:  volumeMounts,
-								VolumeDevices: volumeDevices,
-							},
-						},
-						RestartPolicy: v1.RestartPolicyNever,
-						Volumes: []v1.Volume{
-							{
-								Name: volumeName,
-								VolumeSource: v1.VolumeSource{
-									PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{
-										ClaimName: pvc.Name,
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	if ttlSecondsAfterFinished != nil {
-		testJob.job.Spec.TTLSecondsAfterFinished = ttlSecondsAfterFinished
-	}
-
-	if useAntiAffinity {
-		affinity := &v1.Affinity{
-			PodAntiAffinity: &v1.PodAntiAffinity{
-				RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{
-					{
-						LabelSelector: &metav1.LabelSelector{
-							MatchLabels: map[string]string{"app": selectorValue},
-						},
-						TopologyKey: driver.TopologyKey,
-					},
-				},
-			},
-		}
-		testJob.job.Spec.Template.Spec.Affinity = affinity
-	}
-
-	if isWindows {
-		testJob.job.Spec.Template.Spec.NodeSelector = map[string]string{
-			"kubernetes.io/os": "windows",
-		}
-		testJob.job.Spec.Template.Spec.Containers[0].Image = "mcr.microsoft.com/windows/servercore:" + getWinImageTag(winServerVer)
-		if useCMD {
-			testJob.job.Spec.Template.Spec.Containers[0].Command = []string{"cmd"}
-			testJob.job.Spec.Template.Spec.Containers[0].Args = []string{"/c", command}
-		} else {
-			testJob.job.Spec.Template.Spec.Containers[0].Command = []string{"powershell.exe"}
-			testJob.job.Spec.Template.Spec.Containers[0].Args = []string{"-Command", command}
-		}
-	}
-
-	return testJob
-}
-
-func (t *TestJob) Create(ctx context.Context) {
-	var err error
-	t.job, err = t.client.BatchV1().Jobs(t.namespace.Name).Create(ctx, t.job, metav1.CreateOptions{})
-	framework.ExpectNoError(err)
-}
-
-func (t *TestJob) WaitForAttachBatchCheck(ctx context.Context) error {
-	selector, err := metav1.LabelSelectorAsSelector(t.job.Spec.Selector)
-	framework.ExpectNoError(err)
-	jobPods, err := e2epod.WaitForPodsWithLabel(ctx, t.client, t.namespace.Name, selector)
-	framework.ExpectNoError(err)
-
-	err = waitForPodEvent(ctx, t.client, &jobPods.Items[0], "The maximum number of data disks allowed to be attached to a VM of this size is", 10*time.Minute)
-	if err == nil {
-		return fmt.Errorf("pod %q hit MaximumDataDisksExceeded issue during attaching", jobPods.Items[0].Name)
-	}
-	return nil
-}
-
-// waitForPodEvent waits for a pod event with the given message to be emitted.
-func waitForPodEvent(ctx context.Context, c clientset.Interface, pod *v1.Pod, meg string, timeout time.Duration) error {
-	conditionDesc := fmt.Sprintf("failed with pod event: %s", meg)
-	return e2epod.WaitForPodCondition(ctx, c, pod.Namespace, pod.Name, conditionDesc, timeout, func(pod *v1.Pod) (bool, error) {
-		switch pod.Status.Phase {
-		case v1.PodRunning, v1.PodFailed, v1.PodSucceeded:
-			return true, errors.New("pod running, failed or succeeded")
-		case v1.PodPending:
-			podEvents, err := c.CoreV1().Events(pod.Namespace).List(ctx, metav1.ListOptions{
-				FieldSelector: fields.OneTermEqualSelector("involvedObject.name", pod.Name).String(),
-			})
-			if err != nil {
-				return true, fmt.Errorf("failed to list events for pod %s: %w", pod.Name, err)
-			}
-
-			for _, event := range podEvents.Items {
-				if strings.Contains(event.Message, meg) {
-					return true, nil
-				}
-			}
-		}
-		return false, nil
-	})
-}
-
-func (t *TestJob) Cleanup(ctx context.Context) {
-	err := t.client.BatchV1().Jobs(t.namespace.Name).Delete(ctx, t.job.Name, metav1.DeleteOptions{})
-	if !apierrs.IsNotFound(err) {
-		framework.Logf("deleting Job %q/%q", t.namespace.Name, t.job.Name)
-		framework.ExpectNoError(err)
-	}
 }
 
 type TestPod struct {
