@@ -24,6 +24,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +40,23 @@ import (
 )
 
 const unreadableSuperblockError = "fsck.ext4: Superblock could not be read or does not describe a valid ext2/ext3/ext4 filesystem"
+
+func TestBlockSizeWithoutBlockdev(t *testing.T) {
+	device := os.Getenv("AZUREDISK_TEST_DEVICE")
+	if device == "" {
+		t.Skip("set AZUREDISK_TEST_DEVICE to a readable block device")
+	}
+	m := &mount.SafeFormatAndMount{Exec: exec.New()}
+	out, err := m.Exec.Command("blockdev", "--getsize64", device).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	got, err := getBlockCapacityForStats(device, m)
+	if err != nil || strconv.FormatInt(got, 10) != strings.TrimSpace(string(out)) {
+		t.Fatalf("got %d, %v; blockdev reported %s", got, err, out)
+	}
+}
 
 type fsckExitError struct {
 	status  int

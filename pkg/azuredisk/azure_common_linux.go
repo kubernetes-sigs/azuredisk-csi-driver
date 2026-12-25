@@ -22,6 +22,7 @@ package azuredisk
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -410,6 +411,20 @@ func getDevicePathWithMountPath(mountPath string, m *mount.SafeFormatAndMount) (
 	return devicePath, nil
 }
 
+func getBlockCapacityForStats(devicePath string, m *mount.SafeFormatAndMount) (int64, error) {
+	// Query the current capacity without spawning blockdev on every stats request.
+	// Keep the command fallback for environments that restrict direct ioctls.
+	if fd, err := unix.Open(devicePath, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0); err == nil {
+		size, err := unix.IoctlGetUint64(fd, unix.BLKGETSIZE64)
+		_ = unix.Close(fd)
+		if err == nil && size <= math.MaxInt64 {
+			return int64(size), nil
+		}
+	}
+
+	return getBlockSizeBytes(devicePath, m)
+}
+
 func getBlockSizeBytes(devicePath string, m *mount.SafeFormatAndMount) (int64, error) {
 	output, err := m.Exec.Command("blockdev", "--getsize64", devicePath).Output()
 	if err != nil {
@@ -596,7 +611,7 @@ func (d *Driver) GetVolumeStats(_ context.Context, m *mount.SafeFormatAndMount, 
 		return volUsages, status.Errorf(codes.NotFound, "failed to determine whether %s is block device: %v", target, err)
 	}
 	if isBlock {
-		bcap, err := getBlockSizeBytes(target, m)
+		bcap, err := getBlockCapacityForStats(target, m)
 		if err != nil {
 			return volUsages, status.Errorf(codes.Internal, "failed to get block capacity on path %s: %v", target, err)
 		}
