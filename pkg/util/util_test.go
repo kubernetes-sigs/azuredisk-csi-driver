@@ -365,11 +365,34 @@ func TestGetElementsInArray1NotInArray2(t *testing.T) {
 			array2:         []int{1, 2, 4},
 			expectedOutput: []int{3},
 		},
+		{
+			desc:           "do not report a repeated attachment LUN already present on the node",
+			array1:         []int{3, 3},
+			array2:         []int{3},
+			expectedOutput: []int{},
+		},
+		{
+			desc:           "return each missing LUN once in sorted order",
+			array1:         []int{7, 1, 3, 7, 1},
+			array2:         []int{4, 3, 3},
+			expectedOutput: []int{1, 7},
+		},
 	}
 	for _, testCase := range testCases {
 		output := GetElementsInArray1NotInArray2(testCase.array1, testCase.array2)
 		if !reflect.DeepEqual(output, testCase.expectedOutput) {
 			t.Errorf("got: %v, expected: %v, desc: %v", output, testCase.expectedOutput, testCase.desc)
 		}
+	}
+}
+
+func TestGetElementsInArray1NotInArray2PreservesInputs(t *testing.T) {
+	attachments := []int{7, 1, 3, 7}
+	node := []int{3, 2}
+
+	GetElementsInArray1NotInArray2(attachments, node)
+
+	if !reflect.DeepEqual(attachments, []int{7, 1, 3, 7}) || !reflect.DeepEqual(node, []int{3, 2}) {
+		t.Errorf("input order changed: attachments=%v, node=%v", attachments, node)
 	}
 }
