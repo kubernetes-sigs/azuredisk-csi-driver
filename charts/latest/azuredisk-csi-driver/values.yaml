@@ -61,6 +61,14 @@ controller:
   enableTrafficManager: false
   trafficManagerPort: 7788
   replicas: 2
+  # Optional Deployment strategy override for the controller.
+  # Leave empty to use the Kubernetes default RollingUpdate behavior.
+  # strategy:
+  #   type: RollingUpdate
+  #   rollingUpdate:
+  #     maxSurge: 0
+  #     maxUnavailable: 1
+  strategy: {}
   metricsPort: 29604
   livenessProbe:
     healthPort: 29602
