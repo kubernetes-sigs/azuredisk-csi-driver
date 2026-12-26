@@ -13,6 +13,10 @@ metadata:
 {{- end }}
 spec:
   replicas: {{ .Values.controller.replicas }}
+  {{- with .Values.controller.strategy }}
+  strategy:
+{{ toYaml . | indent 4 }}
+  {{- end }}
   selector:
     matchLabels:
       app: {{ .Values.controller.name }}
