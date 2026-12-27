@@ -47,8 +47,12 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-// DynamicallyProvisionedVolumeSnapshotCrossRegionTest checks Azure restore
-// placement and, with a destination kubeconfig, reads the restored volume.
+// DynamicallyProvisionedVolumeSnapshotCrossRegionTest will provision required StorageClass(es),VolumeSnapshotClass(es), PVC(s) and Pod(s)
+// Waiting for the PV provisioner to create a new PV
+// Testing if the Pod(s) can write and read to mounted volumes
+// Create a snapshot, validate the data is still on the disk, and then write and read to it again
+// And finally delete the snapshot
+// This test only supports a single volume
 type DynamicallyProvisionedVolumeSnapshotCrossRegionTest struct {
 	CSIDriver                      driver.PVTestDriver
 	Pod                            PodDetails
@@ -57,14 +61,18 @@ type DynamicallyProvisionedVolumeSnapshotCrossRegionTest struct {
 	SnapshotStorageClassParameters map[string]string
 }
 
-func (t *DynamicallyProvisionedVolumeSnapshotCrossRegionTest) Run(ctx context.Context, client clientset.Interface, restclient restclientset.Interface, namespace *v1.Namespace) {
+func (t *DynamicallyProvisionedVolumeSnapshotCrossRegionTest) Run(ctx context.Context, client clientset.Interface, restclient restclientset.Interface, namespace *v1.Namespace, verifyDestination bool) {
 	target := strings.ToLower(strings.TrimSpace(os.Getenv("AZURE_DISK_E2E_DESTINATION_REGION")))
 	if target == "" {
 		target = t.SnapshotStorageClassParameters["location"]
 	}
 	gomega.Expect(target).NotTo(gomega.BeEmpty(), "destination region")
 	var destination clientset.Interface
-	if path := os.Getenv("AZURE_DISK_E2E_DESTINATION_KUBECONFIG"); path != "" {
+	if verifyDestination {
+		path := os.Getenv("AZURE_DISK_E2E_DESTINATION_KUBECONFIG")
+		if path == "" {
+			ginkgo.Skip("set AZURE_DISK_E2E_DESTINATION_KUBECONFIG to run the checksum check on a cluster in the destination region")
+		}
 		config, err := clientcmd.BuildConfigFromFlags("", path)
 		framework.ExpectNoError(err, "loading destination kubeconfig")
 		destination, err = clientset.NewForConfig(config)
@@ -116,19 +124,20 @@ func (t *DynamicallyProvisionedVolumeSnapshotCrossRegionTest) Run(ctx context.Co
 	gomega.Expect(sourceRegion).NotTo(gomega.BeEmpty())
 	gomega.Expect(strings.EqualFold(sourceRegion, target)).To(gomega.BeFalse(), "source disk is already in destination region %s", target)
 
-	//create external resource group
-	externalRG := credentials.ResourceGroupPrefix + string(uuid.NewUUID())
-	ginkgo.By("Creating external resource group: " + externalRG)
-	_, err = azureClient.EnsureResourceGroup(ctx, externalRG, creds.Location, nil)
-	framework.ExpectNoError(err)
-	defer func() {
-		// Only delete resource group the test created
-		if strings.HasPrefix(externalRG, credentials.ResourceGroupPrefix) {
+	fixtureRG := strings.TrimSpace(os.Getenv("AZURE_DISK_E2E_CROSS_REGION_RESOURCE_GROUP"))
+	externalRG := fixtureRG
+	if externalRG == "" {
+		//create external resource group
+		externalRG = credentials.ResourceGroupPrefix + string(uuid.NewUUID())
+		ginkgo.By("Creating external resource group: " + externalRG)
+		_, err = azureClient.EnsureResourceGroup(ctx, externalRG, creds.Location, nil)
+		framework.ExpectNoError(err)
+		defer func() {
+			// Only delete resource group the test created
 			framework.Logf("Deleting resource group %s", externalRG)
-			err := azureClient.DeleteResourceGroup(ctx, externalRG)
-			framework.ExpectNoError(err)
-		}
-	}()
+			framework.ExpectNoError(azureClient.DeleteResourceGroup(ctx, externalRG))
+		}()
+	}
 
 	ginkgo.By("creating volume snapshot class with external rg " + externalRG)
 	snapshotParameters := map[string]string{}
@@ -177,8 +186,11 @@ func (t *DynamicallyProvisionedVolumeSnapshotCrossRegionTest) Run(ctx context.Co
 	restoredStorageClassParameters := map[string]string{}
 	maps.Copy(restoredStorageClassParameters, t.StorageClassParameters)
 	restoredStorageClassParameters["location"] = target
+	if fixtureRG != "" {
+		restoredStorageClassParameters["resourceGroup"] = fixtureRG
+	}
 	const destinationReadSKU = "StandardSSD_ZRS"
-	if destination != nil {
+	if verifyDestination {
 		// The reader is scheduled by region, so the restored disk must support cross-zone attach.
 		restoredStorageClassParameters["skuName"] = destinationReadSKU
 	}
@@ -199,8 +211,7 @@ func (t *DynamicallyProvisionedVolumeSnapshotCrossRegionTest) Run(ctx context.Co
 	gomega.Expect(restored.Properties.CreationData).NotTo(gomega.BeNil())
 	expectCrossRegionMatch(ptr.Deref(restored.Properties.CreationData.SourceResourceID, ""), snapshotID, "restored disk source")
 
-	if destination == nil {
-		ginkgo.By("provisioning verified only; set AZURE_DISK_E2E_DESTINATION_KUBECONFIG to verify the restored data")
+	if !verifyDestination {
 		return
 	}
 	gomega.Expect(restored.SKU).NotTo(gomega.BeNil(), "restored disk %s has no SKU", restoredID)

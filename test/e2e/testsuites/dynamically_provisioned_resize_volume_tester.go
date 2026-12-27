@@ -38,13 +38,12 @@ import (
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
+	"k8s.io/utils/ptr"
 
 	consts "sigs.k8s.io/azuredisk-csi-driver/pkg/azureconstants"
 	"sigs.k8s.io/azuredisk-csi-driver/pkg/azureutils"
 	volumehelper "sigs.k8s.io/azuredisk-csi-driver/pkg/util"
 	"sigs.k8s.io/azuredisk-csi-driver/test/e2e/driver"
-	"sigs.k8s.io/azuredisk-csi-driver/test/utils/azure"
-	"sigs.k8s.io/azuredisk-csi-driver/test/utils/credentials"
 )
 
 // DynamicallyProvisionedResizeVolumeTest will provision required StorageClass(es), PVC(s)
@@ -129,19 +128,19 @@ dd if=/tmp/resize-marker of="$1" bs=4096 count=1 conv=fsync`, "sh", devicePath)
 	ginkgo.By("checking the Azure disk SKU before resizing")
 	pv, err := client.CoreV1().PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
 	framework.ExpectNoError(err, "getting PV for PVC %s", pvcName)
-	var diskURI string
-	if pv.Spec.CSI != nil {
-		diskURI = pv.Spec.CSI.VolumeHandle
-	} else if pv.Spec.AzureDisk != nil {
-		diskURI = pv.Spec.AzureDisk.DataDiskURI
+	volumeHandle := func(volume *v1.PersistentVolume) string {
+		if volume.Spec.CSI != nil {
+			return volume.Spec.CSI.VolumeHandle
+		}
+		if volume.Spec.AzureDisk != nil {
+			return volume.Spec.AzureDisk.DataDiskURI
+		}
+		return ""
 	}
+	diskURI := volumeHandle(pv)
 	_, resourceGroup, diskName, err := azureutils.GetInfoFromURI(diskURI)
 	framework.ExpectNoError(err, "getting disk name from %q", diskURI)
-	creds, err := credentials.CreateAzureCredentialFile()
-	framework.ExpectNoError(err)
-	azureClient, err := azure.GetAzureClient(creds.Cloud, creds.SubscriptionID, creds.AADClientID, creds.TenantID, creds.AADClientSecret, creds.AADFederatedTokenFile)
-	framework.ExpectNoError(err)
-	disksClient, err := azureClient.GetAzureDisksClient()
+	disksClient, err := baselineAzureClient().GetAzureDisksClient()
 	framework.ExpectNoError(err, "getting Azure disks client")
 	if sku := expectedParameters["skuName"]; sku != "" {
 		disk, err := disksClient.Get(ctx, resourceGroup, diskName)
@@ -257,6 +256,9 @@ dd if=/tmp/resize-marker of="$1" bs=4096 count=1 conv=fsync`, "sh", devicePath)
 		if err != nil {
 			return false, err
 		}
+		if newPv.UID != pv.UID || !strings.EqualFold(volumeHandle(newPv), diskURI) {
+			return false, fmt.Errorf("PV %s no longer references the original disk %s", pv.Name, diskURI)
+		}
 		newPvSize = newPv.Spec.Capacity["storage"]
 		if !newSize.Equal(newPvSize) {
 			return false, nil
@@ -268,7 +270,21 @@ dd if=/tmp/resize-marker of="$1" bs=4096 count=1 conv=fsync`, "sh", devicePath)
 		if disk.Properties == nil || disk.Properties.DiskSizeGB == nil {
 			return false, fmt.Errorf("Azure disk %s has no reported size", diskURI)
 		}
-		return volumehelper.GiBToBytes(int64(*disk.Properties.DiskSizeGB)) == newSize.Value(), nil
+		if state := ptr.Deref(disk.Properties.DiskState, ""); !t.ResizeOffline && state != armcompute.DiskStateAttached {
+			return false, fmt.Errorf("Azure disk %s was %q during online expansion, expected Attached", diskURI, state)
+		}
+		if volumehelper.GiBToBytes(int64(*disk.Properties.DiskSizeGB)) != newSize.Value() {
+			return false, nil
+		}
+		if t.ResizeOffline {
+			if state := ptr.Deref(disk.Properties.DiskState, ""); state != armcompute.DiskStateUnattached {
+				return false, fmt.Errorf("Azure disk %s was %q at the expanded size, expected Unattached", diskURI, state)
+			}
+			if sku := expectedParameters["skuName"]; sku != "" && (disk.SKU == nil || string(ptr.Deref(disk.SKU.Name, "")) != sku) {
+				return false, fmt.Errorf("Azure disk %s does not have the requested SKU %s after expansion: %+v", diskURI, sku, disk.SKU)
+			}
+		}
+		return true, nil
 	})
 	framework.ExpectNoError(err, "waiting for PV %s and Azure disk to reach %s (last PV capacity %s)", pv.Name, newSize.String(), newPvSize.String())
 
@@ -283,6 +299,30 @@ dd if=/tmp/resize-marker of="$1" bs=4096 count=1 conv=fsync`, "sh", devicePath)
 		err = waitForStatefulSetComplete(ctx, client, namespace, tStatefulSet.statefulset)
 		framework.ExpectNoError(err, "waiting for the resized StatefulSet to remount its disk")
 		tStatefulSet.WaitForPodReady(ctx)
+
+		ginkgo.By("confirming the resized disk reattaches to the replacement pod")
+		replacement, err := pods.Get(ctx, originalPod.Name, metav1.GetOptions{})
+		framework.ExpectNoError(err)
+		gomega.Expect(replacement.UID).NotTo(gomega.Equal(originalPod.UID))
+		framework.ExpectNoError(wait.PollUntilContextTimeout(ctx, 5*time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+			list, err := attachments.List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return false, err
+			}
+			for _, a := range list.Items {
+				if ptr.Deref(a.Spec.Source.PersistentVolumeName, "") != pv.Name || a.Spec.NodeName != replacement.Spec.NodeName ||
+					a.Spec.Attacher != originalAttachment.Spec.Attacher || a.UID == originalAttachment.UID ||
+					a.DeletionTimestamp != nil || !a.Status.Attached {
+					continue
+				}
+				disk, err := disksClient.Get(ctx, resourceGroup, diskName)
+				if err != nil {
+					return false, err
+				}
+				return disk.Properties != nil && ptr.Deref(disk.Properties.DiskState, "") == armcompute.DiskStateAttached, nil
+			}
+			return false, nil
+		}), "waiting for a new attached VolumeAttachment for PV %s on node %s and Azure disk %s to be attached", pv.Name, replacement.Spec.NodeName, diskURI)
 	}
 
 	ginkgo.By("waiting for the PVC to report the expanded capacity")
@@ -321,8 +361,11 @@ dd if=/tmp/resize-marker of="$1" bs=4096 count=1 conv=fsync`, "sh", devicePath)
 		_, err = e2ekubectl.RunKubectl(namespace.Name, "exec", tStatefulSet.podName, "--", "sh", "-ec",
 			`dd if="$1" of=/tmp/resize-readback bs=4096 count=1
 cmp /tmp/resize-marker /tmp/resize-readback
-dd if=/tmp/resize-marker of="$1" bs=4096 count=1 seek="$2" conv=fsync
+dd if=/dev/urandom of=/tmp/resize-tail-marker bs=4096 count=1
+dd if=/tmp/resize-tail-marker of="$1" bs=4096 count=1 seek="$2" conv=fsync,notrunc
 dd if="$1" of=/tmp/resize-readback bs=4096 count=1 skip="$2"
+cmp /tmp/resize-tail-marker /tmp/resize-readback
+dd if="$1" of=/tmp/resize-readback bs=4096 count=1
 cmp /tmp/resize-marker /tmp/resize-readback`, "sh", devicePath, strconv.FormatInt((originalDeviceBytes+4095)/4096, 10))
 		framework.ExpectNoError(err, "verifying existing data and writing beyond the old capacity of %s", devicePath)
 	} else {
