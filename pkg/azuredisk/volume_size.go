@@ -27,6 +27,9 @@ import (
 
 // getCreateVolumeSizeGiB applies the disk size minimum before checking the CSI byte limit.
 func getCreateVolumeSizeGiB(capacityBytes, limitBytes int64, performancePlus bool) (int, error) {
+	if capacityBytes < 0 || limitBytes < 0 {
+		return 0, status.Error(codes.InvalidArgument, "capacity bounds must be nonnegative")
+	}
 	requestGiB := int(volumehelper.RoundUpGiB(capacityBytes))
 
 	if performancePlus && requestGiB < consts.PerformancePlusMinimumDiskSizeGiB {
@@ -44,7 +47,7 @@ func getCreateVolumeSizeGiB(capacityBytes, limitBytes int64, performancePlus boo
 		if capacityBytes > limitBytes {
 			code = codes.InvalidArgument
 		}
-		return 0, status.Error(code, "After round-up, volume size exceeds the limit specified")
+		return 0, status.Errorf(code, "disk size %d GiB exceeds the limit of %d bytes", requestGiB, limitBytes)
 	}
 	return requestGiB, nil
 }

@@ -36,6 +36,8 @@ func TestGetCreateVolumeSizeGiB(t *testing.T) {
 		wantGiB         int
 		wantCode        codes.Code
 	}{
+		{name: "negative required bytes", required: -1, wantCode: codes.InvalidArgument},
+		{name: "negative limit bytes", limit: -1, wantCode: codes.InvalidArgument},
 		{name: "no limit", required: gib + 1, wantGiB: 2},
 		{name: "exact limit after rounding", required: gib + 1, limit: 2 * gib, wantGiB: 2},
 		{name: "non-integral limit with room", required: gib + 1, limit: 2*gib + 1, wantGiB: 2},
