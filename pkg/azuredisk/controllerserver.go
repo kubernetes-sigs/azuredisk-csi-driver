@@ -1911,7 +1911,8 @@ func (d *Driver) getSnapshotByID(ctx context.Context, subsID, resourceGroup, sna
 	return azureutils.GenerateCSISnapshot(sourceVolumeID, snapshot)
 }
 
-// GetSourceDiskSize recursively searches for the sourceDisk and returns: sourceDisk disk size, error
+// GetSourceDiskSize returns the size of the oldest ancestor that can be found for the given disk, and the given disk itself.
+// If the parent cannot be fetched (e.g. it is a snapshot, or it has been deleted), the size of the given disk is returned.
 func (d *Driver) GetSourceDiskSize(ctx context.Context, subsID, resourceGroup, diskName string, curDepth, maxDepth int) (*int32, *armcompute.Disk, error) {
 	if curDepth > maxDepth {
 		return nil, nil, status.Error(codes.Internal, fmt.Sprintf("current depth (%d) surpassed the max depth (%d) while searching for the source disk size", curDepth, maxDepth))
@@ -1931,7 +1932,14 @@ func (d *Driver) GetSourceDiskSize(ctx context.Context, subsID, resourceGroup, d
 		if err != nil {
 			return nil, result, status.Error(codes.Internal, fmt.Sprintf("failed to get subscription id, resource group from disk uri (%s) with error(%v)", sourceResourceID, err))
 		}
-		return d.GetSourceDiskSize(ctx, subsID, parentResourceGroup, parentDiskName, curDepth+1, maxDepth)
+		parentDiskSizeGB, _, err := d.GetSourceDiskSize(ctx, subsID, parentResourceGroup, parentDiskName, curDepth+1, maxDepth)
+		if err == nil {
+			return parentDiskSizeGB, result, nil
+		}
+		if result.Properties.DiskSizeGB == nil {
+			return nil, result, err
+		}
+		klog.Warningf("failed to get parent(%s) of disk(%s), use the size of the disk itself, err: %v", sourceResourceID, diskName, err)
 	}
 
 	if (*result.Properties).DiskSizeGB == nil {

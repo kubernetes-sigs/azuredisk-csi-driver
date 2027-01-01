@@ -1233,6 +1233,84 @@ func TestCreateVolume(t *testing.T) {
 	}
 }
 
+func TestCreateVolumeCloneUsesSourceDiskZone(t *testing.T) {
+	const resourcePrefix = "/subscriptions/subs/resourceGroups/rg/providers/Microsoft.Compute/"
+	parentDisk := &armcompute.Disk{
+		Zones:      []*string{to.Ptr("3")},
+		Properties: &armcompute.DiskProperties{DiskSizeGB: to.Ptr(int32(5))},
+	}
+	tests := []struct {
+		name       string
+		parentID   string
+		parentDisk *armcompute.Disk
+	}{
+		{name: "source disk has no parent"},
+		{name: "source disk was restored from a snapshot", parentID: resourcePrefix + "snapshots/parent"},
+		{name: "source disk was cloned from a deleted disk", parentID: resourcePrefix + "disks/parent"},
+		{name: "source disk was cloned from a disk in another zone", parentID: resourcePrefix + "disks/parent", parentDisk: parentDisk},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cntl := gomock.NewController(t)
+			d, err := NewFakeDriver(cntl)
+			require.NoError(t, err)
+
+			sourceDisk := &armcompute.Disk{
+				Zones:      []*string{to.Ptr("2")},
+				Properties: &armcompute.DiskProperties{DiskSizeGB: to.Ptr(int32(5))},
+			}
+			diskClient := mock_diskclient.NewMockInterface(cntl)
+			d.getClientFactory().(*mock_azclient.MockClientFactory).EXPECT().GetDiskClientForSub(gomock.Any()).Return(diskClient, nil).AnyTimes()
+			diskClient.EXPECT().Get(gomock.Any(), "rg", "source").Return(sourceDisk, nil).AnyTimes()
+			if test.parentID != "" {
+				sourceDisk.Properties.CreationData = &armcompute.CreationData{
+					CreateOption:     to.Ptr(armcompute.DiskCreateOptionCopy),
+					SourceResourceID: to.Ptr(test.parentID),
+				}
+				var parentErr error
+				if test.parentDisk == nil {
+					parentErr = errors.New("parent not found")
+				}
+				diskClient.EXPECT().Get(gomock.Any(), "rg", "parent").Return(test.parentDisk, parentErr).AnyTimes()
+			}
+
+			clonedDisk := &armcompute.Disk{
+				ID: to.Ptr(resourcePrefix + "disks/clone"),
+				Properties: &armcompute.DiskProperties{
+					DiskSizeGB: to.Ptr(int32(10)), ProvisioningState: to.Ptr("Succeeded"),
+				},
+			}
+			diskClient.EXPECT().Get(gomock.Any(), gomock.Any(), "clone").Return(clonedDisk, nil).AnyTimes()
+			var createdZones []*string
+			diskClient.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any(), "clone", gomock.Any()).
+				DoAndReturn(func(_ context.Context, _, _ string, model armcompute.Disk) (*armcompute.Disk, error) {
+					createdZones = model.Zones
+					return clonedDisk, nil
+				})
+
+			resp, err := d.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+				Name:               "clone",
+				VolumeCapabilities: stdVolumeCapabilities,
+				CapacityRange:      &csi.CapacityRange{RequiredBytes: volumehelper.GiBToBytes(10)},
+				Parameters:         map[string]string{consts.LocationField: "westus", consts.SkuNameField: "Premium_LRS"},
+				AccessibilityRequirements: &csi.TopologyRequirement{
+					Preferred: []*csi.Topology{{Segments: map[string]string{topologyKey: "westus-1"}}},
+				},
+				VolumeContentSource: &csi.VolumeContentSource{
+					Type: &csi.VolumeContentSource_Volume{
+						Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: resourcePrefix + "disks/source"},
+					},
+				},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, []*string{to.Ptr("2")}, createdZones)
+			assert.Equal(t, "true", resp.Volume.VolumeContext[consts.ResizeRequired])
+			require.Len(t, resp.Volume.AccessibleTopology, 1)
+			assert.Equal(t, "westus-2", resp.Volume.AccessibleTopology[0].Segments[topologyKey])
+		})
+	}
+}
+
 func TestCreateVolumeRetriesIncompleteQADClaimWithoutUnclaim(t *testing.T) {
 	cntl := gomock.NewController(t)
 	d, err := NewFakeDriver(cntl)
@@ -5802,10 +5880,10 @@ func TestGetSourceDiskSize(t *testing.T) {
 				d, _ := NewFakeDriver(cntl)
 				diskSizeGB1 := int32(16)
 				diskSizeGB2 := int32(8)
-				sourceURI := "/subscriptions/xxxxxxxx/resourcegroups/test-rg/providers/microsoft.compute/disks/test-disk-1"
+				sourceURI := "/subscriptions/xxxxxxxx/resourcegroups/test-rg/providers/microsoft.compute/disks/test-disk-2"
 				creationData := armcompute.CreationData{
-					CreateOption: to.Ptr(armcompute.DiskCreateOptionCopy),
-					SourceURI:    &sourceURI,
+					CreateOption:     to.Ptr(armcompute.DiskCreateOptionCopy),
+					SourceResourceID: &sourceURI,
 				}
 				diskProperties1 := armcompute.DiskProperties{
 					CreationData: &creationData,
@@ -5822,18 +5900,66 @@ func TestGetSourceDiskSize(t *testing.T) {
 				}
 				diskClient := mock_diskclient.NewMockInterface(cntl)
 				d.getClientFactory().(*mock_azclient.MockClientFactory).EXPECT().GetDiskClientForSub(gomock.Any()).Return(diskClient, nil).AnyTimes()
-				diskClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(disk1, nil).Return(disk2, nil).AnyTimes()
-				size, _, _ := d.GetSourceDiskSize(context.Background(), "", "test-rg", "test-disk-1", 0, 2)
-				expectedOutput := diskSizeGB2
-				if *size != expectedOutput {
-					t.Errorf("actualOutput: (%v), expectedOutput: (%v)", *size, expectedOutput)
-				}
+				diskClient.EXPECT().Get(gomock.Any(), "test-rg", "test-disk-1").Return(disk1, nil)
+				diskClient.EXPECT().Get(gomock.Any(), "test-rg", "test-disk-2").Return(disk2, nil)
+				size, disk, err := d.GetSourceDiskSize(context.Background(), "", "test-rg", "test-disk-1", 0, 2)
+				require.NoError(t, err)
+				assert.Equal(t, to.Ptr(diskSizeGB2), size)
+				assert.Same(t, disk1, disk, "the direct source disk should be returned, not its parent")
+			},
+		},
+		{
+			name: "parent is a snapshot",
+			testFunc: func(t *testing.T) {
+				testGetSourceDiskSizeParentNotFound(t, "snapshots", to.Ptr(int32(16)))
+			},
+		},
+		{
+			name: "parent disk is deleted",
+			testFunc: func(t *testing.T) {
+				testGetSourceDiskSizeParentNotFound(t, "disks", to.Ptr(int32(16)))
+			},
+		},
+		{
+			name: "parent disk is deleted and DiskSizeGB is nil",
+			testFunc: func(t *testing.T) {
+				testGetSourceDiskSizeParentNotFound(t, "disks", nil)
 			},
 		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, tc.testFunc)
 	}
+}
+
+// testGetSourceDiskSizeParentNotFound checks the result for a source disk whose own parent cannot be fetched.
+func testGetSourceDiskSizeParentNotFound(t *testing.T, parentType string, diskSizeGB *int32) {
+	cntl := gomock.NewController(t)
+	d, err := NewFakeDriver(cntl)
+	require.NoError(t, err)
+	disk := &armcompute.Disk{
+		Properties: &armcompute.DiskProperties{
+			CreationData: &armcompute.CreationData{
+				CreateOption:     to.Ptr(armcompute.DiskCreateOptionCopy),
+				SourceResourceID: to.Ptr("/subscriptions/xxxxxxxx/resourceGroups/test-rg/providers/Microsoft.Compute/" + parentType + "/parent"),
+			},
+			DiskSizeGB: diskSizeGB,
+		},
+	}
+	notFoundErr := errors.New("parent not found")
+	diskClient := mock_diskclient.NewMockInterface(cntl)
+	d.getClientFactory().(*mock_azclient.MockClientFactory).EXPECT().GetDiskClientForSub(gomock.Any()).Return(diskClient, nil).AnyTimes()
+	diskClient.EXPECT().Get(gomock.Any(), "test-rg", "test-disk").Return(disk, nil)
+	diskClient.EXPECT().Get(gomock.Any(), "test-rg", "parent").Return(nil, notFoundErr)
+
+	size, sourceDisk, err := d.GetSourceDiskSize(context.Background(), "", "test-rg", "test-disk", 0, 2)
+	if diskSizeGB == nil {
+		require.ErrorIs(t, err, notFoundErr)
+	} else {
+		require.NoError(t, err)
+	}
+	assert.Equal(t, diskSizeGB, size)
+	assert.Same(t, disk, sourceDisk)
 }
 
 func TestGetSnapshotSKU(t *testing.T) {
