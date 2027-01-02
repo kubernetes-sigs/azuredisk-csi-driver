@@ -22,6 +22,7 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
@@ -31,6 +32,8 @@ import (
 	"k8s.io/kubernetes/test/e2e/framework"
 	"k8s.io/kubernetes/test/e2e/framework/deployment"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/azuredisk-csi-driver/pkg/azureutils"
 	"sigs.k8s.io/azuredisk-csi-driver/test/e2e/driver"
 )
 
@@ -44,6 +47,7 @@ type PodFailover struct {
 	Volume                 VolumeDetails
 	PodCheck               *PodExecCheck
 	StorageClassParameters map[string]string
+	CrossZone              bool
 }
 
 func (t *PodFailover) Run(ctx context.Context, client clientset.Interface, namespace *v1.Namespace) {
@@ -55,6 +59,9 @@ func (t *PodFailover) Run(ctx context.Context, client clientset.Interface, names
 	}
 
 	gomega.Expect(*tDeployment.deployment.Spec.Replicas).To(gomega.Equal(int32(1)), "pod failover requires a single replica")
+	if t.CrossZone {
+		tDeployment.deployment.Spec.Strategy = appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
+	}
 
 	ginkgo.By("deploying the deployment")
 	tDeployment.Create(ctx)
@@ -85,14 +92,27 @@ func (t *PodFailover) Run(ctx context.Context, client clientset.Interface, names
 		volumes = append(volumes, pv)
 	}
 
+	sourceNode, err := client.CoreV1().Nodes().Get(ctx, originalPod.Spec.NodeName, metav1.GetOptions{})
+	framework.ExpectNoError(err)
+	sourceZone := sourceNode.Labels[driver.TopologyKey]
+	if t.CrossZone && !azureutils.IsValidAvailabilityZone(sourceZone, sourceNode.Labels[v1.LabelTopologyRegion]) {
+		ginkgo.Skip("cross-zone failover requires a source node with an Azure availability zone")
+	}
 	nodes, err := client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	framework.ExpectNoError(err)
 	hasDestination := false
+	var targetZone string
 	for i := range nodes.Items {
-		matches, err := canHostFailoverPod(originalPod, &nodes.Items[i], volumes)
+		node := &nodes.Items[i]
+		zone := node.Labels[driver.TopologyKey]
+		if t.CrossZone && (zone == sourceZone || !azureutils.IsValidAvailabilityZone(zone, sourceNode.Labels[v1.LabelTopologyRegion])) {
+			continue
+		}
+		matches, err := canHostFailoverPod(originalPod, node, volumes)
 		framework.ExpectNoError(err)
 		if matches {
 			hasDestination = true
+			targetZone = zone
 			break
 		}
 	}
@@ -100,19 +120,37 @@ func (t *PodFailover) Run(ctx context.Context, client clientset.Interface, names
 		ginkgo.Skip(fmt.Sprintf("no other ready, schedulable node matches pod placement, taints, and PV topology for pod %s on node %s", originalPod.Name, originalPod.Spec.NodeName))
 	}
 
-	sourceNode, err := client.CoreV1().Nodes().Get(ctx, originalPod.Spec.NodeName, metav1.GetOptions{})
-	framework.ExpectNoError(err)
-	ginkgo.By(fmt.Sprintf("cordoning pod's node %s", sourceNode.Name))
-
-	testPod := TestPod{
-		client: client,
+	var checksum string
+	if t.CrossZone {
+		disks, err := baselineAzureClient().GetAzureDisksClient()
+		framework.ExpectNoError(err)
+		gomega.Expect(volumes).To(gomega.HaveLen(1))
+		gomega.Expect(volumes[0].Spec.CSI).NotTo(gomega.BeNil())
+		_, rg, name, err := azureutils.GetInfoFromURI(volumes[0].Spec.CSI.VolumeHandle)
+		framework.ExpectNoError(err)
+		disk, err := disks.Get(ctx, rg, name)
+		framework.ExpectNoError(err)
+		gomega.Expect(disk.SKU).NotTo(gomega.BeNil())
+		expectCrossRegionMatch(string(ptr.Deref(disk.SKU.Name, "")), t.StorageClassParameters["skuName"], "failover disk SKU")
+		checksum = restartChecksum(namespace.Name, originalPod.Name, t.Pod.Volumes[0], true)
+		ginkgo.By(fmt.Sprintf("recreating the deployment pod in zone %s instead of %s", targetZone, sourceZone))
+		deployments := client.AppsV1().Deployments(namespace.Name)
+		current, err := deployments.Get(ctx, tDeployment.deployment.Name, metav1.GetOptions{})
+		framework.ExpectNoError(err)
+		if current.Spec.Template.Spec.NodeSelector == nil {
+			current.Spec.Template.Spec.NodeSelector = map[string]string{}
+		}
+		current.Spec.Template.Spec.NodeSelector[driver.TopologyKey] = targetZone
+		_, err = deployments.Update(ctx, current, metav1.UpdateOptions{})
+		framework.ExpectNoError(err)
+	} else {
+		ginkgo.By(fmt.Sprintf("cordoning pod's node %s", sourceNode.Name))
+		testPod := TestPod{client: client}
+		defer testPod.SetNodeUnschedulable(context.WithoutCancel(ctx), sourceNode.Name, sourceNode.Spec.Unschedulable)
+		testPod.SetNodeUnschedulable(ctx, sourceNode.Name, true)
+		ginkgo.By("deleting the pod for deployment")
+		tDeployment.DeletePodAndWait(ctx)
 	}
-
-	defer testPod.SetNodeUnschedulable(context.WithoutCancel(ctx), sourceNode.Name, sourceNode.Spec.Unschedulable)
-	testPod.SetNodeUnschedulable(ctx, sourceNode.Name, true)
-
-	ginkgo.By("deleting the pod for deployment")
-	tDeployment.DeletePodAndWait(ctx)
 
 	ginkgo.By("checking that a ready replacement pod is running on a different node")
 	gomega.Eventually(ctx, func() error {
@@ -126,9 +164,21 @@ func (t *PodFailover) Run(ctx context.Context, client clientset.Interface, names
 		if err := checkFailoverReplacement(originalPod, &pods.Items[0]); err != nil {
 			return err
 		}
+		if t.CrossZone {
+			node, err := client.CoreV1().Nodes().Get(ctx, pods.Items[0].Spec.NodeName, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if node.Labels[driver.TopologyKey] != targetZone {
+				return fmt.Errorf("replacement pod %s is not in target zone %s", pods.Items[0].Name, targetZone)
+			}
+		}
 		tDeployment.podNames = []string{pods.Items[0].Name}
 		return nil
 	}, pollLongTimeout, poll).Should(gomega.Succeed())
+	if t.CrossZone {
+		gomega.Expect(restartChecksum(namespace.Name, tDeployment.podNames[0], t.Pod.Volumes[0], false)).To(gomega.Equal(checksum))
+	}
 
 	if t.PodCheck != nil {
 		ginkgo.By("check pod exec")

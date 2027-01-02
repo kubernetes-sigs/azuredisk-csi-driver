@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
 	v1 "k8s.io/api/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/azuredisk-csi-driver/test/e2e/driver"
@@ -53,11 +54,19 @@ func (t *DynamicallyProvisionedStatefulSetTest) Run(ctx context.Context, client 
 		tStatefulSet.PollForStringInPodsExec(t.PodCheck.Cmd, t.PodCheck.ExpectedString)
 	}
 
+	var checksum string
+	if !t.Pod.IsWindows && t.PodCheck != nil {
+		checksum = restartChecksum(namespace.Name, tStatefulSet.podName, t.Pod.Volumes[0], true)
+	}
+
 	ginkgo.By("deleting the pod for statefulset")
 	tStatefulSet.DeletePodAndWait(ctx)
 
 	ginkgo.By("checking again that the pod is running")
 	tStatefulSet.WaitForPodReady(ctx)
+	if checksum != "" {
+		gomega.Expect(restartChecksum(namespace.Name, tStatefulSet.podName, t.Pod.Volumes[0], false)).To(gomega.Equal(checksum))
+	}
 
 	if t.PodCheck != nil {
 		ginkgo.By("check pod exec after pod restart again")

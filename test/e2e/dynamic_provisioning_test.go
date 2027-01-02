@@ -19,7 +19,9 @@ package e2e
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
+	"time"
 
 	"sigs.k8s.io/azuredisk-csi-driver/test/e2e/driver"
 	"sigs.k8s.io/azuredisk-csi-driver/test/e2e/testsuites"
@@ -100,6 +102,318 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 	})
 
 	testDriver = driver.InitAzureDiskDriver()
+	for _, mode := range []storagev1.VolumeBindingMode{storagev1.VolumeBindingImmediate, storagev1.VolumeBindingWaitForFirstConsumer} {
+		ginkgo.It(fmt.Sprintf("should verify %s binding and CSI node registration [disk.csi.azure.com]", mode), func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			testsuites.VerifyBindingAndRegistration(ctx, cs, ns, testDriver, location, mode)
+		})
+	}
+	if !isMultiZone {
+		ginkgo.It("should report CSI node volume stats after a Windows filesystem write [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			if !isWindowsCluster || os.Getenv("AZURE_DISK_E2E_NODE_VOLUME_STATS") != "true" {
+				ginkgo.Skip("requires TEST_WINDOWS and AZURE_DISK_E2E_NODE_VOLUME_STATS=true")
+			}
+			testsuites.VerifyWindowsNodeVolumeStats(ctx, cs, ns, testDriver, winServerVer)
+		}, ginkgo.SpecTimeout(25*time.Minute))
+		for _, test := range []struct {
+			name string
+			mode testsuites.VolumeMode
+		}{
+			{"filesystem usage and inodes", testsuites.FileSystem},
+			{"raw block device capacity", testsuites.Block},
+		} {
+			ginkgo.It("should report CSI node volume stats for "+test.name+" [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+				skipIfUsingInTreeVolumePlugin()
+				skipIfTestingInWindowsCluster()
+				if os.Getenv("AZURE_DISK_E2E_NODE_VOLUME_STATS") != "true" {
+					ginkgo.Skip("set AZURE_DISK_E2E_NODE_VOLUME_STATS=true to test the node CSI socket")
+				}
+				testsuites.VerifyNodeVolumeStats(ctx, cs, ns, testDriver, test.mode)
+			}, ginkgo.SpecTimeout(15*time.Minute))
+		}
+		ginkgo.It("should list CSI volumes and their published nodes [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			endpoint := os.Getenv("AZURE_DISK_E2E_INVENTORY_ENDPOINT")
+			if endpoint == "" {
+				ginkgo.Skip("set AZURE_DISK_E2E_INVENTORY_ENDPOINT to a private controller endpoint with volume listing enabled")
+			}
+			testsuites.VerifyVolumeInventory(ctx, cs, ns, testDriver, endpoint, os.Getenv("AZURE_DISK_E2E_INVENTORY_RESOURCE_GROUP"))
+		}, ginkgo.SpecTimeout(25*time.Minute))
+		ginkgo.It("should list CSI snapshots by source and snapshot ID [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfOnAzureStackCloud()
+			endpoint := os.Getenv("AZURE_DISK_E2E_INVENTORY_ENDPOINT")
+			if endpoint == "" {
+				ginkgo.Skip("set AZURE_DISK_E2E_INVENTORY_ENDPOINT to a private controller endpoint with snapshot listing enabled")
+			}
+			testsuites.VerifySnapshotInventory(ctx, cs, snapshotrcs, ns, testDriver, endpoint, os.Getenv("AZURE_DISK_E2E_INVENTORY_RESOURCE_GROUP"))
+		}, ginkgo.SpecTimeout(25*time.Minute))
+		for _, method := range []struct {
+			name    string
+			inPlace bool
+		}{
+			{"incremental snapshot restore", false},
+			{"an in-place VolumeAttributesClass update", true},
+		} {
+			ginkgo.It("should migrate a Premium SSD to Premium SSD v2 using "+method.name+" [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+				skipIfUsingInTreeVolumePlugin()
+				skipIfTestingInWindowsCluster()
+				skipIfOnAzureStackCloud()
+				if os.Getenv("AZURE_DISK_E2E_PREMIUM_V2_MIGRATION") != "true" {
+					ginkgo.Skip("set AZURE_DISK_E2E_PREMIUM_V2_MIGRATION=true on a cluster that supports Premium SSD v2 conversion")
+				}
+				testsuites.VerifyPremiumV2Migration(ctx, cs, snapshotrcs, ns, testDriver, method.inPlace)
+			}, ginkgo.SpecTimeout(65*time.Minute))
+		}
+		ginkgo.It("should apply a VolumeAttributesClass during initial provisioning [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			if os.Getenv("AZURE_DISK_E2E_INITIAL_VAC") != "true" {
+				ginkgo.Skip("set AZURE_DISK_E2E_INITIAL_VAC=true on a cluster with VolumeAttributesClass and Premium SSD v2 support")
+			}
+			testsuites.VerifyVolumeAttributesClassAtProvisioning(ctx, cs, ns, testDriver)
+		})
+		ginkgo.It("should apply a VolumeAttributesClass update to a bound PVC [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			if os.Getenv("AZURE_DISK_E2E_VAC_UPDATE") != "true" {
+				ginkgo.Skip("set AZURE_DISK_E2E_VAC_UPDATE=true on a cluster with VolumeAttributesClass and Premium SSD v2 support")
+			}
+			testsuites.VerifyVolumeAttributesClassUpdate(ctx, cs, ns, testDriver, nil, nil, false)
+		})
+		ginkgo.It("should recover an in-progress VolumeAttributesClass update after a CSI resizer restart [disk.csi.azure.com]", ginkgo.Serial, func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			if os.Getenv("AZURE_DISK_E2E_VAC_RESTART") != "true" {
+				ginkgo.Skip("set AZURE_DISK_E2E_VAC_RESTART=true only on an approved test cluster")
+			}
+			testsuites.VerifyVolumeAttributesClassUpdate(ctx, cs, ns, testDriver, nil, nil, true)
+		})
+		for _, tc := range []struct {
+			name, rejection string
+			parameters      map[string]string
+		}{
+			{"non-numeric IOPS", `(?i)parse diskiopsreadwrite:not-a-number`, map[string]string{"DiskIOPSReadWrite": "not-a-number", "DiskMBpsReadWrite": "200"}},
+			{"a SKU change on an attached disk", `(?i)cannot change account type.*while it is attached`, map[string]string{"skuName": "StandardSSD_LRS"}},
+		} {
+			ginkgo.It("should reject "+tc.name+" in a VolumeAttributesClass update and recover [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+				skipIfUsingInTreeVolumePlugin()
+				skipIfTestingInWindowsCluster()
+				skipIfOnAzureStackCloud()
+				if os.Getenv("AZURE_DISK_E2E_VAC_UPDATE") != "true" {
+					ginkgo.Skip("set AZURE_DISK_E2E_VAC_UPDATE=true on a cluster with VolumeAttributesClass and Premium SSD v2 support")
+				}
+				testsuites.VerifyVolumeAttributesClassUpdate(ctx, cs, ns, testDriver, tc.parameters, regexp.MustCompile(tc.rejection), false)
+			})
+		}
+		for _, tc := range []struct {
+			name, sku, expectedError string
+			minutes                  int
+			expiry                   bool
+		}{
+			{name: "should restore from a Premium SSD v2 instant-access snapshot before its copy completes", sku: "PremiumV2_LRS", minutes: 60},
+			{name: "should restore from an Ultra Disk instant-access snapshot before its copy completes", sku: "UltraSSD_LRS", minutes: 300},
+			{name: "should reject an instant-access snapshot duration below the minimum", sku: "StandardSSD_LRS", minutes: 59, expectedError: "must be between 60 and 300 minutes"},
+			{name: "should reject an instant-access snapshot duration above the maximum", sku: "StandardSSD_LRS", minutes: 301, expectedError: "must be between 60 and 300 minutes"},
+			{name: "should reject enabling instant access on a Standard SSD snapshot", sku: "StandardSSD_LRS", minutes: 60, expectedError: "InstantAccessDuration"},
+			{name: "should expire instant access without deleting the snapshot", sku: "PremiumV2_LRS", minutes: 60, expiry: true},
+		} {
+			ginkgo.It(tc.name+" [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+				skipIfUsingInTreeVolumePlugin()
+				skipIfTestingInWindowsCluster()
+				skipIfOnAzureStackCloud()
+				if tc.sku != "StandardSSD_LRS" && os.Getenv("AZURE_DISK_E2E_INSTANT_ACCESS_SKU") != tc.sku {
+					ginkgo.Skip("set AZURE_DISK_E2E_INSTANT_ACCESS_SKU to " + tc.sku + " on a cluster that can attach that disk tier")
+				}
+				if tc.expiry && os.Getenv("AZURE_DISK_E2E_INSTANT_ACCESS_EXPIRY") != "true" {
+					ginkgo.Skip("set AZURE_DISK_E2E_INSTANT_ACCESS_EXPIRY=true to wait for the 60-minute window")
+				}
+				testsuites.VerifyInstantAccessSnapshot(ctx, cs, snapshotrcs, ns, testDriver, tc.sku, tc.minutes, tc.expectedError, tc.expiry)
+			}, ginkgo.SpecTimeout(85*time.Minute))
+		}
+		ginkgo.It("should restore incremental snapshot generations after source deletion [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			testsuites.VerifyIncrementalSnapshotGenerations(ctx, cs, snapshotrcs, ns, testDriver)
+		})
+		for _, waitEnabled := range []bool{false, true} {
+			name := "should return a pending CSI snapshot and report readiness on retry"
+			if waitEnabled {
+				name = "should wait inside the CSI call for the snapshot copy to finish"
+			}
+			ginkgo.It(name+" [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+				skipIfUsingInTreeVolumePlugin()
+				skipIfTestingInWindowsCluster()
+				skipIfOnAzureStackCloud()
+				asyncEndpoint := os.Getenv("AZURE_DISK_E2E_SNAPSHOT_ASYNC_ENDPOINT")
+				waitEndpoint := os.Getenv("AZURE_DISK_E2E_SNAPSHOT_WAIT_ENDPOINT")
+				if asyncEndpoint == "" || waitEndpoint == "" {
+					ginkgo.Skip("requires private CSI endpoints with snapshot waiting disabled and enabled")
+				}
+				testsuites.VerifySnapshotReadiness(ctx, cs, ns, testDriver, asyncEndpoint, waitEndpoint, waitEnabled)
+			}, ginkgo.SpecTimeout(20*time.Minute))
+		}
+		for _, encrypted := range []bool{false, true} {
+			name := "should verify full snapshot properties and deletion policies in Azure"
+			if encrypted {
+				name = "should verify full snapshot properties and deletion policies with customer-managed encryption in Azure"
+			}
+			ginkgo.It(name+" [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+				skipIfUsingInTreeVolumePlugin()
+				skipIfTestingInWindowsCluster()
+				skipIfOnAzureStackCloud()
+				var encryptionSet string
+				if encrypted {
+					encryptionSet = os.Getenv("AZURE_DISK_E2E_DISK_ENCRYPTION_SET_ID")
+					if encryptionSet == "" {
+						ginkgo.Skip("set AZURE_DISK_E2E_DISK_ENCRYPTION_SET_ID to a customer-managed Disk Encryption Set")
+					}
+				}
+				testsuites.VerifyFullSnapshot(ctx, cs, snapshotrcs, ns, testDriver, encryptionSet)
+			})
+		}
+		for _, tc := range []struct {
+			name      string
+			denyWrite bool
+		}{
+			{name: "should create and delete a full cross-subscription snapshot"},
+			{name: "should reject a cross-subscription snapshot without Azure permission to write it", denyWrite: true},
+		} {
+			ginkgo.It(tc.name+" [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+				skipIfUsingInTreeVolumePlugin()
+				skipIfTestingInWindowsCluster()
+				skipIfOnAzureStackCloud()
+				testsuites.VerifyCrossSubscriptionSnapshot(ctx, cs, snapshotrcs, ns, testDriver, tc.denyWrite)
+			})
+		}
+		ginkgo.It("should retry a same-size clone without using a source in another namespace [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			if driver.QADEnabled() {
+				ginkgo.Skip("requires controller-created disks")
+			}
+			other, err := f.CreateNamespace(ctx, "azuredisk-clone-source", nil)
+			framework.ExpectNoError(err)
+			testsuites.VerifySameSizeCloneRetry(ctx, cs, ns, other, testDriver)
+		})
+		ginkgo.It("should reject a same-size clone without Azure permission to create the target disk [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			if driver.QADEnabled() {
+				ginkgo.Skip("requires controller-created disks")
+			}
+			deniedRG := os.Getenv("AZURE_DISK_E2E_CLONE_DENIED_RESOURCE_GROUP")
+			if deniedRG == "" {
+				ginkgo.Skip("set AZURE_DISK_E2E_CLONE_DENIED_RESOURCE_GROUP to a resource group where the CSI controller cannot create disks")
+			}
+			testsuites.VerifySameSizeCloneAuthorization(ctx, cs, ns, testDriver, deniedRG)
+		})
+		for _, encrypted := range []bool{false, true} {
+			name := "should preserve a same-size clone after source deletion and reject cloning a terminating source"
+			if encrypted {
+				name = "should preserve a customer-managed encrypted same-size clone after source deletion"
+			}
+			ginkgo.It(name+" [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+				skipIfUsingInTreeVolumePlugin()
+				skipIfTestingInWindowsCluster()
+				skipIfOnAzureStackCloud()
+				if driver.QADEnabled() {
+					ginkgo.Skip("requires controller-created disks")
+				}
+				var encryptionSet string
+				if encrypted {
+					encryptionSet = os.Getenv("AZURE_DISK_E2E_DISK_ENCRYPTION_SET_ID")
+					if encryptionSet == "" {
+						ginkgo.Skip("set AZURE_DISK_E2E_DISK_ENCRYPTION_SET_ID to a customer-managed Disk Encryption Set")
+					}
+				}
+				testsuites.VerifySameSizeCloneDeletion(ctx, cs, ns, testDriver, encryptionSet)
+			})
+		}
+		ginkgo.It("should reject unsatisfiable WaitForFirstConsumer topology [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			testsuites.VerifyUnsatisfiableBinding(ctx, cs, ns, testDriver)
+		})
+		ginkgo.It("should reject filesystem ReadWriteMany for a shared disk [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfOnAzureStackCloud()
+			testsuites.VerifyUnsupportedFilesystemRWX(ctx, cs, ns, testDriver)
+		})
+		ginkgo.It("should preserve data across a container restart and garbage-collect a generic ephemeral PVC [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			testsuites.VerifyGenericEphemeralVolume(ctx, cs, ns, testDriver)
+		})
+		ginkgo.It("should preserve raw block data after reattach, clone and snapshot restore [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			parameters := map[string]string{"skuName": "StandardSSD_LRS"}
+			if supportsZRS {
+				parameters["skuName"] = "StandardSSD_ZRS"
+			}
+			testsuites.VerifyRawBlockCopies(ctx, cs, snapshotrcs, ns, testDriver, parameters)
+		})
+	}
+	ginkgo.It("should allow only one pod at a time to use a ReadWriteOncePod claim [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+		skipIfUsingInTreeVolumePlugin()
+		skipIfTestingInWindowsCluster()
+
+		volume := t.normalizeVolume(testsuites.VolumeDetails{
+			ClaimSize:        "10Gi",
+			VolumeAccessMode: v1.ReadWriteOncePod,
+		}, isMultiZone)
+		testsuites.VerifyReadWriteOncePod(ctx, cs, ns, testDriver, volume)
+	})
+
+	if !isMultiZone {
+		ginkgo.It("should verify effective provisioning settings and reject invalid parameters [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			if driver.QADEnabled() {
+				ginkgo.Skip("requires controller-driven attachment and unmodified StorageClass defaults")
+			}
+			if location == "" {
+				ginkgo.Fail("cluster region is not configured")
+			}
+			testsuites.VerifyProvisioningParameters(ctx, cs, ns, testDriver, location)
+		})
+
+		ginkgo.It("should read and remount a volume shared read-only with a pod on the same node [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			if driver.QADEnabled() {
+				ginkgo.Skip("requires controller-driven attachment")
+			}
+			testsuites.VerifyCollocatedReadOnlyMount(ctx, cs, ns, testDriver, testsuites.VolumeDetails{
+				ClaimSize: "10Gi", VolumeAccessMode: v1.ReadWriteOnce,
+			})
+		})
+	} else {
+		ginkgo.It("should provision a zonal disk in the first consumer's zone [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			if driver.QADEnabled() {
+				ginkgo.Skip("requires controller-driven attachment")
+			}
+			testsuites.VerifyZonalProvisioning(ctx, cs, ns, testDriver, t.normalizeVolume(testsuites.VolumeDetails{
+				ClaimSize: "10Gi", VolumeAccessMode: v1.ReadWriteOnce,
+			}, true), location)
+		})
+	}
+
 	ginkgo.It("should create a volume on demand with mount options [kubernetes.io/azure-disk] [disk.csi.azure.com] [Windows]", func(ctx ginkgo.SpecContext) {
 		pvcSize := "10Gi"
 		if isMultiZone {
@@ -532,9 +846,10 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 			},
 		}, isMultiZone)
 		test := testsuites.DynamicallyProvisionedReclaimPolicyTest{
-			CSIDriver: testDriver,
-			Volumes:   volumes,
-			Azuredisk: azurediskDriver,
+			CSIDriver:          testDriver,
+			Volumes:            volumes,
+			Azuredisk:          azurediskDriver,
+			VerifyRetainedData: !isWindowsCluster,
 		}
 		test.Run(ctx, cs, ns)
 	})
@@ -571,7 +886,6 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 			PodWithClonedVolume: podWithClonedVolume,
 			StorageClassParameters: map[string]string{
 				"skuName": "Standard_LRS",
-				"fsType":  "xfs",
 			},
 		}
 		test.Run(ctx, cs, ns)
@@ -583,11 +897,12 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 			ginkgo.Skip("test case not supported by Windows clusters with non host process deployment drivers")
 		}
 
+		const sourceGiB, cloneGiB = 10, 20
 		pod := testsuites.PodDetails{
 			Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{
 				{
 					FSType:    "xfs",
-					ClaimSize: "10Gi",
+					ClaimSize: fmt.Sprintf("%dGi", sourceGiB),
 					VolumeMount: testsuites.VolumeMountDetails{
 						NameGenerate:      "test-volume-",
 						MountPathGenerate: "/mnt/test-",
@@ -598,28 +913,57 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 			IsWindows:    isWindowsCluster,
 			WinServerVer: winServerVer,
 		}
-		clonedVolumeSize := "20Gi"
-
 		podWithClonedVolume := testsuites.PodDetails{
 			Cmd:          convertToPowershellorCmdCommandIfNecessary("df -h | grep /mnt/test- | awk '{print $2}' | grep -E '19|20'"),
 			IsWindows:    isWindowsCluster,
 			WinServerVer: winServerVer,
+		}
+		if !isWindowsCluster {
+			const marker = "original larger-clone data"
+			const extraMiB = (sourceGiB << 10) + 1
+			pod.Cmd = fmt.Sprintf(`set -eu
+cd /mnt/test-1
+printf '%%s\n' %q > original
+sync`, marker)
+			podWithClonedVolume.Cmd = fmt.Sprintf(`set -eu
+set -o pipefail
+cd /mnt/test-1
+marker_hash=$(printf '%%s\n' %q | sha256sum)
+verify_original() {
+	printf '%%s  original\n' "${marker_hash%%%% *}" | sha256sum -c -
+}
+verify_original
+
+device=$(awk '$5 == "/mnt/test-1" { print $3; exit }' /proc/self/mountinfo)
+test -n "$device"
+device_bytes=$(( $(cat "/sys/dev/block/$device/size") * 512 ))
+filesystem_bytes=$(( $(df -kP . | awk 'NR == 2 {print $2}') * 1024 ))
+echo "guest device bytes=$device_bytes, filesystem bytes=$filesystem_bytes"
+test "$device_bytes" -eq %d
+test "$filesystem_bytes" -ge %d
+test "$filesystem_bytes" -le "$device_bytes"
+
+extra_mib=%d
+extra_bytes=$((extra_mib * 1048576))
+dd if=/dev/zero of=extra bs=1048576 count="$extra_mib" conv=fsync
+test "$(wc -c < extra)" -eq "$extra_bytes"
+expected=$(head -c "$extra_bytes" /dev/zero | sha256sum)
+printf '%%s  extra\n' "${expected%%%% *}" | sha256sum -c -
+verify_original`, marker, cloneGiB<<30, (cloneGiB-1)<<30, extraMiB)
 		}
 
 		test := testsuites.DynamicallyProvisionedVolumeCloningTest{
 			CSIDriver:           testDriver,
 			Pod:                 pod,
 			PodWithClonedVolume: podWithClonedVolume,
-			ClonedVolumeSize:    clonedVolumeSize,
+			ClonedVolumeSize:    fmt.Sprintf("%dGi", cloneGiB),
 			StorageClassParameters: map[string]string{
 				"skuName": "Standard_LRS",
-				"fsType":  "xfs",
 			},
 		}
 		if !isUsingInTreeVolumePlugin && supportsZRS {
 			test.StorageClassParameters = map[string]string{
 				"skuName":             "StandardSSD_ZRS",
-				"fsType":              "xfs",
 				"networkAccessPolicy": "DenyAll",
 				"PublicNetworkAccess": "Disabled",
 			}
@@ -683,7 +1027,11 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 
 		pods := []testsuites.PodDetails{
 			{
-				Cmd: "dd if=/dev/zero of=/dev/xvda bs=1024k count=100 && echo 'hello world' > /mnt/test-1/data && grep 'hello world' /mnt/test-1/data",
+				Cmd: `set -eu
+					test -b /dev/xvda
+					printf 'mixed-block-marker' | dd of=/dev/xvda bs=4096 conv=fsync
+					echo 'hello world' > /mnt/test-1/data
+					sync`,
 				Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{
 					{
 						FSType:    "ext4",
@@ -708,15 +1056,11 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 				}, isMultiZone),
 			},
 		}
-		test := testsuites.DynamicallyProvisionedCmdVolumeTest{
-			CSIDriver:              testDriver,
-			Pods:                   pods,
-			StorageClassParameters: map[string]string{"skuName": "Premium_LRS"},
-		}
+		parameters := map[string]string{"skuName": "Premium_LRS"}
 		if !isUsingInTreeVolumePlugin && supportsZRS {
-			test.StorageClassParameters = map[string]string{"skuName": "StandardSSD_ZRS"}
+			parameters["skuName"] = "StandardSSD_ZRS"
 		}
-		test.Run(ctx, cs, ns)
+		testsuites.VerifyMixedVolumePersistence(ctx, cs, ns, testDriver, pods[0], parameters)
 	})
 
 	ginkgo.It("should create a pod, write and read to it, take a volume snapshot, and create another pod from the snapshot [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
@@ -820,94 +1164,19 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 	})
 
 	//nolint:dupl
-	ginkgo.It("should create a pod with small storage size, take a volume snapshot cross region, and restore disk in another region [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
-		skipIfUsingInTreeVolumePlugin()
-		skipIfTestingInWindowsCluster()
-
-		pod := testsuites.PodDetails{
-			IsWindows:    isWindowsCluster,
-			WinServerVer: winServerVer,
-			Cmd:          convertToPowershellorCmdCommandIfNecessary("echo 'hello world' > /mnt/test-1/data"),
-			Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{
-				{
-					FSType:    getFSType(isWindowsCluster),
-					ClaimSize: "10Gi",
-					VolumeMount: testsuites.VolumeMountDetails{
-						NameGenerate:      "test-volume-",
-						MountPathGenerate: "/mnt/test-",
-					},
-					VolumeAccessMode: v1.ReadWriteOnce,
-				},
-			}, isMultiZone),
-		}
-		podWithSnapshot := testsuites.PodDetails{
-			IsWindows:    isWindowsCluster,
-			WinServerVer: winServerVer,
-			Cmd:          convertToPowershellorCmdCommandIfNecessary("grep 'hello world' /mnt/test-1/data"),
-		}
-		test := testsuites.DynamicallyProvisionedVolumeSnapshotCrossRegionTest{
-			CSIDriver:              testDriver,
-			Pod:                    pod,
-			PodWithSnapshot:        podWithSnapshot,
-			StorageClassParameters: map[string]string{"skuName": "StandardSSD_LRS"},
-			SnapshotStorageClassParameters: map[string]string{
-				"incremental": "true", "dataAccessAuthMode": "AzureActiveDirectory", "location": "westus2",
-			},
-		}
-		if location == "westus2" {
-			test.SnapshotStorageClassParameters["location"] = "westeurope"
-		}
-		if isAzureStackCloud {
-			test.StorageClassParameters = map[string]string{"skuName": "Standard_LRS"}
-		}
-		test.Run(ctx, cs, snapshotrcs, ns)
+	ginkgo.It("should verify cross-region snapshot and restore provisioning for a 10Gi disk [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+		t.runCrossRegionRestore(ctx, cs, snapshotrcs, ns, testDriver, isMultiZone, "10Gi", false)
 	})
 
 	//nolint:dupl
-	ginkgo.It("should create a pod with large storage size, take a volume snapshot cross region, and restore disk in another region [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
-		skipIfUsingInTreeVolumePlugin()
-		skipIfTestingInWindowsCluster()
-
-		pod := testsuites.PodDetails{
-			IsWindows:    isWindowsCluster,
-			WinServerVer: winServerVer,
-			Cmd:          convertToPowershellorCmdCommandIfNecessary("echo 'hello world' > /mnt/test-1/data"),
-			Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{
-				{
-					FSType:    getFSType(isWindowsCluster),
-					ClaimSize: "100Gi",
-					VolumeMount: testsuites.VolumeMountDetails{
-						NameGenerate:      "test-volume-",
-						MountPathGenerate: "/mnt/test-",
-					},
-					VolumeAccessMode: v1.ReadWriteOnce,
-				},
-			}, isMultiZone),
-		}
-		podWithSnapshot := testsuites.PodDetails{
-			IsWindows:    isWindowsCluster,
-			WinServerVer: winServerVer,
-			Cmd:          convertToPowershellorCmdCommandIfNecessary("grep 'hello world' /mnt/test-1/data"),
-		}
-		test := testsuites.DynamicallyProvisionedVolumeSnapshotCrossRegionTest{
-			CSIDriver:              testDriver,
-			Pod:                    pod,
-			PodWithSnapshot:        podWithSnapshot,
-			StorageClassParameters: map[string]string{"skuName": "StandardSSD_LRS"},
-			SnapshotStorageClassParameters: map[string]string{
-				"incremental": "true", "dataAccessAuthMode": "AzureActiveDirectory", "location": "westus2",
-				"tags": "environment=test,owner=e2e", "userAgent": "azuredisk-csi-driver-e2e",
-			},
-		}
-		if location == "westus2" {
-			test.SnapshotStorageClassParameters["location"] = "westeurope"
-		}
-		if isAzureStackCloud {
-			test.StorageClassParameters = map[string]string{"skuName": "Standard_LRS"}
-		}
-		test.Run(ctx, cs, snapshotrcs, ns)
+	ginkgo.It("should verify cross-region snapshot and restore provisioning for a 100Gi disk [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+		t.runCrossRegionRestore(ctx, cs, snapshotrcs, ns, testDriver, isMultiZone, "100Gi", false)
 	})
-
+	for _, size := range []string{"10Gi", "100Gi"} {
+		ginkgo.It(fmt.Sprintf("should verify the restored data checksum in the destination region for a %s disk [disk.csi.azure.com]", size), func(ctx ginkgo.SpecContext) {
+			t.runCrossRegionRestore(ctx, cs, snapshotrcs, ns, testDriver, isMultiZone, size, true)
+		})
+	}
 	ginkgo.It("should create a pod with multiple volumes [kubernetes.io/azure-disk] [disk.csi.azure.com] [Windows]", func(ctx ginkgo.SpecContext) {
 		volumes := []testsuites.VolumeDetails{}
 		var writes, reads []string
@@ -979,15 +1248,15 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 
 		test := testsuites.DynamicallyProvisionedResizeVolumeTest{
 			CSIDriver:              testDriver,
-			Volume:                 volume,
 			Pod:                    pod,
 			ResizeOffline:          true,
 			StorageClassParameters: map[string]string{"skuName": "Standard_LRS"},
 		}
-		if !isUsingInTreeVolumePlugin && supportsZRS {
-			test.StorageClassParameters = map[string]string{
-				"skuName": "StandardSSD_ZRS",
-				"fsType":  "btrfs",
+		if supportsZRS && !isAzureStackCloud {
+			test.StorageClassParameters["skuName"] = "StandardSSD_ZRS"
+			if !isWindowsCluster {
+				test.StorageClassParameters["fsType"] = "btrfs"
+				test.Pod.Volumes[0].MountOptions = nil
 			}
 		}
 		test.Run(ctx, cs, ns)
@@ -1025,7 +1294,6 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 
 		test := testsuites.DynamicallyProvisionedResizeVolumeTest{
 			CSIDriver:              testDriver,
-			Volume:                 volume,
 			Pod:                    pod,
 			ResizeOffline:          false,
 			StorageClassParameters: map[string]string{"skuName": "Standard_LRS"},
@@ -1035,38 +1303,25 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 
 	ginkgo.It("should create a block volume on demand and dynamically resize it without detaching [disk.csi.azure.com] ", func(ctx ginkgo.SpecContext) {
 		skipIfUsingInTreeVolumePlugin()
+		skipIfTestingInWindowsCluster()
 
-		//Subscription must be registered for LiveResize
+		// Subscription must be registered for LiveResize.
 		volume := testsuites.VolumeDetails{
 			ClaimSize: "10Gi",
 			VolumeMount: testsuites.VolumeMountDetails{
 				NameGenerate:      "test-volume-",
-				MountPathGenerate: "/mnt/test-",
+				MountPathGenerate: "/dev/test-disk-",
 			},
 			VolumeAccessMode: v1.ReadWriteOnce,
 			VolumeMode:       testsuites.Block,
 		}
 		pod := testsuites.PodDetails{
-			Cmd: convertToPowershellorCmdCommandIfNecessary("while true; do echo $(date -u) >> /mnt/test-1/data; sleep 3600; done"),
-			Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{
-				{
-					ClaimSize: volume.ClaimSize,
-					MountOptions: []string{
-						"barrier=1",
-						"acl",
-					},
-					VolumeMount:      volume.VolumeMount,
-					VolumeAccessMode: v1.ReadWriteOnce,
-				},
-			}, isMultiZone),
-			IsWindows:    isWindowsCluster,
-			WinServerVer: winServerVer,
-			UseCMD:       false,
+			Cmd:     "while true; do sleep 3600; done",
+			Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{volume}, isMultiZone),
 		}
 
 		test := testsuites.DynamicallyProvisionedResizeVolumeTest{
 			CSIDriver:              testDriver,
-			Volume:                 volume,
 			Pod:                    pod,
 			ResizeOffline:          false,
 			StorageClassParameters: map[string]string{"skuName": "Standard_LRS"},
@@ -1235,7 +1490,7 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 		test.Run(ctx, cs, ns)
 	})
 
-	ginkgo.It("Should test pod failover with cordoning a node using ZRS", func(ctx ginkgo.SpecContext) {
+	ginkgo.It("should move a ZRS workload to a different availability zone", func(ctx ginkgo.SpecContext) {
 		skipIfUsingInTreeVolumePlugin()
 		skipIfNotZRSSupported()
 		skipIfTestingInWindowsCluster()
@@ -1275,6 +1530,7 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 		storageClassParameters := map[string]string{"skuName": "StandardSSD_ZRS"}
 
 		test := testsuites.PodFailover{
+			CrossZone: true,
 			CSIDriver: testDriver,
 			Pod:       pod,
 			Volume:    volume,
@@ -1359,9 +1615,19 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 		skipIfUsingInTreeVolumePlugin()
 		skipIfOnAzureStackCloud()
 		skipIfTestingInWindowsCluster()
+		const readAheadKiB = "768"
 		pods := []testsuites.PodDetails{
 			{
-				Cmd: convertToPowershellorCmdCommandIfNecessary("echo 'hello world' > /mnt/test-1/data && grep 'hello world' /mnt/test-1/data"),
+				Cmd: `set -e
+echo 'hello world' > /mnt/test-1/data
+grep 'hello world' /mnt/test-1/data
+device=$(awk '$5 == "/mnt/test-1" { print $3; exit }' /proc/self/mountinfo)
+[ -n "$device" ] || { echo "No block device found for /mnt/test-1"; exit 1; }
+devicePath=$(readlink -f "/sys/dev/block/$device")
+if [ -f "$devicePath/partition" ]; then devicePath=${devicePath%/*}; fi
+actual=$(cat "$devicePath/queue/read_ahead_kb")
+echo "read_ahead_kb=$actual; expected ` + readAheadKiB + `"
+[ "$actual" = "` + readAheadKiB + `" ]`,
 				Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{
 					{
 						ClaimSize: "10Gi",
@@ -1390,7 +1656,7 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 				"device-setting/queue/scheduler":      "none",
 				"device-setting/device/queue_depth":   "17",
 				"device-setting/queue/nr_requests":    "44",
-				"device-setting/queue/read_ahead_kb":  "256",
+				"device-setting/queue/read_ahead_kb":  readAheadKiB,
 				"device-setting/queue/wbt_lat_usec":   "0",
 				"device-setting/queue/rotational":     "0",
 			},
@@ -1399,38 +1665,50 @@ func (t *dynamicProvisioningTestSuite) defineTests(isMultiZone bool) {
 		test.Run(ctx, cs, ns)
 	})
 
-	ginkgo.It("should succeed without MaximumDataDisksExceeded", func(ctx ginkgo.SpecContext) {
-		// there's cleanup issue of PVs with this test in the Windows with hostprocess, skip it for now
-		skipIfTestingInWindowsCluster()
-		skipIfOnAzureStackCloud()
-		skipIfUsingInTreeVolumePlugin()
-		pods := []testsuites.PodDetails{
-			{
-				Cmd: convertToPowershellorCmdCommandIfNecessary("echo 'Data for pod $HOSTNAME' > /mnt/test-1/data && sleep 30"),
-				Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{
-					{
-						FSType:    "ext3",
-						ClaimSize: "1Gi",
-						VolumeMount: testsuites.VolumeMountDetails{
-							NameGenerate:      "test-volume-",
-							MountPathGenerate: "/mnt/test-",
-						},
-						VolumeAccessMode: v1.ReadWriteOnce,
-					},
-				}, isMultiZone),
-				IsWindows:    isWindowsCluster,
-				WinServerVer: winServerVer,
-			},
-		}
-		test := testsuites.DynamicallyProvisionedAttachBatchTest{
-			CSIDriver: testDriver,
-			Pods:      pods,
-		}
-		test.Run(ctx, cs, ns)
-	})
+	if !isMultiZone {
+		ginkgo.It("should enforce the advertised CSI attachment limit and schedule after a slot is freed [disk.csi.azure.com]", ginkgo.Serial, func(ctx ginkgo.SpecContext) {
+			skipIfTestingInWindowsCluster()
+			skipIfOnAzureStackCloud()
+			skipIfUsingInTreeVolumePlugin()
+			testsuites.VerifyAttachmentLimit(ctx, cs, ns, testDriver)
+		})
+	}
 }
 
 // Normalize volumes by adding allowed topology values and WaitForFirstConsumer binding mode if we are testing in a multi-az cluster
+func (t *dynamicProvisioningTestSuite) runCrossRegionRestore(ctx ginkgo.SpecContext, client clientset.Interface, snapshots restclientset.Interface, ns *v1.Namespace, csiDriver driver.PVTestDriver, isMultiZone bool, size string, verifyDestination bool) {
+	skipIfUsingInTreeVolumePlugin()
+	skipIfTestingInWindowsCluster()
+	skipIfOnAzureStackCloud()
+	target := "westus2"
+	if location == target {
+		target = "westeurope"
+	}
+	test := testsuites.DynamicallyProvisionedVolumeSnapshotCrossRegionTest{
+		CSIDriver: csiDriver,
+		Pod: testsuites.PodDetails{
+			Cmd: "echo 'hello world' > /mnt/test-1/data",
+			Volumes: t.normalizeVolumes([]testsuites.VolumeDetails{{
+				FSType:    getFSType(false),
+				ClaimSize: size,
+				VolumeMount: testsuites.VolumeMountDetails{
+					NameGenerate:      "test-volume-",
+					MountPathGenerate: "/mnt/test-",
+				},
+				VolumeAccessMode: v1.ReadWriteOnce,
+			}}, isMultiZone),
+		},
+		PodWithSnapshot:                testsuites.PodDetails{Cmd: "grep -qx 'hello world' /mnt/test-1/data"},
+		StorageClassParameters:         map[string]string{"skuName": "StandardSSD_LRS"},
+		SnapshotStorageClassParameters: map[string]string{"incremental": "true", "dataAccessAuthMode": "AzureActiveDirectory", "location": target},
+	}
+	if size == "100Gi" {
+		test.SnapshotStorageClassParameters["tags"] = "environment=test,owner=e2e"
+		test.SnapshotStorageClassParameters["userAgent"] = "azuredisk-csi-driver-e2e"
+	}
+	test.Run(ctx, client, snapshots, ns, verifyDestination)
+}
+
 func (t *dynamicProvisioningTestSuite) normalizeVolumes(volumes []testsuites.VolumeDetails, isMultiZone bool) []testsuites.VolumeDetails {
 	for i := range volumes {
 		volumes[i] = t.normalizeVolume(volumes[i], isMultiZone)
@@ -1439,6 +1717,9 @@ func (t *dynamicProvisioningTestSuite) normalizeVolumes(volumes []testsuites.Vol
 }
 
 func (t *dynamicProvisioningTestSuite) normalizeVolume(volume testsuites.VolumeDetails, isMultiZone bool) testsuites.VolumeDetails {
+	if isWindowsCluster && volume.FSType != "" && volume.VolumeMode != testsuites.Block {
+		volume.FSType = getFSType(true)
+	}
 	driverName := os.Getenv(driver.AzureDriverNameVar)
 	switch driverName {
 	case "kubernetes.io/azure-disk":

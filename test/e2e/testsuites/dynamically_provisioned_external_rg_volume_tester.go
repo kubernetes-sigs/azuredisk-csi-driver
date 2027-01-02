@@ -59,11 +59,14 @@ func (t *DynamicallyProvisionedExternalRgVolumeTest) Run(ctx context.Context, cl
 	ginkgo.By("Prow test resource group: " + creds.ResourceGroup)
 	azureClient, err := azure.GetAzureClient(creds.Cloud, creds.SubscriptionID, creds.AADClientID, creds.TenantID, creds.AADClientSecret, creds.AADFederatedTokenFile)
 	framework.ExpectNoError(err)
+	disks, err := azureClient.GetAzureDisksClient()
+	framework.ExpectNoError(err)
 	var externalRG string
 	var externalRGList []string
 	type externalClaim struct {
-		pvc           *TestPersistentVolumeClaim
-		resourceGroup string
+		pvc              *TestPersistentVolumeClaim
+		resourceGroup    string
+		verifiedDiskName *string
 	}
 	var claims []externalClaim
 	defer func() {
@@ -93,13 +96,21 @@ func (t *DynamicallyProvisionedExternalRgVolumeTest) Run(ctx context.Context, cl
 			externalRGList = append(externalRGList, externalRG)
 		}
 		storageClassParams["resourceGroup"] = externalRG
+		var verifiedDiskName string
+		rg := externalRG
+		defer func() {
+			if verifiedDiskName != "" {
+				framework.ExpectNoError(waitForAzureDiskDeletion(ctx, disks, rg, verifiedDiskName),
+					"checking disk deletion before removing resource group %s", rg)
+			}
+		}()
 
 		ginkgo.By("creating volume in external rg " + externalRG)
 		tpvc, pvcCleanup := volume.SetupDynamicPersistentVolumeClaim(ctx, client, namespace, t.CSIDriver, storageClassParams)
 		for i := range pvcCleanup {
 			defer pvcCleanup[i](ctx)
 		}
-		claims = append(claims, externalClaim{pvc: tpvc, resourceGroup: externalRG})
+		claims = append(claims, externalClaim{pvc: tpvc, resourceGroup: externalRG, verifiedDiskName: &verifiedDiskName})
 		tpod.SetupVolume(tpvc.persistentVolumeClaim, volume.VolumeMount.NameGenerate+strconv.Itoa(i+1), volume.VolumeMount.MountPathGenerate+strconv.Itoa(i+1), volume.VolumeMount.ReadOnly)
 	}
 
@@ -116,11 +127,18 @@ func (t *DynamicallyProvisionedExternalRgVolumeTest) Run(ctx context.Context, cl
 		pv := claim.pvc.persistentVolume
 		gomega.Expect(pv.Spec.CSI).NotTo(gomega.BeNil(), "external resource group test requires a CSI PV")
 		diskURI := pv.Spec.CSI.VolumeHandle
-		subscriptionID, resourceGroup, _, err := azureutils.GetInfoFromURI(diskURI)
+		subscriptionID, resourceGroup, name, err := azureutils.GetInfoFromURI(diskURI)
 		framework.ExpectNoError(err, "parsing disk URI for PV %s", pv.Name)
 		gomega.Expect(strings.EqualFold(subscriptionID, creds.SubscriptionID)).To(gomega.BeTrue(),
 			"disk %s must be in subscription %s", diskURI, creds.SubscriptionID)
 		gomega.Expect(strings.EqualFold(resourceGroup, claim.resourceGroup)).To(gomega.BeTrue(),
 			"disk %s must be in external resource group %s", diskURI, claim.resourceGroup)
+		disk, err := disks.Get(ctx, claim.resourceGroup, name)
+		framework.ExpectNoError(err, "finding the mounted disk in its requested resource group")
+		gomega.Expect(disk.ID).NotTo(gomega.BeNil())
+		expectCrossRegionMatch(*disk.ID, diskURI, "Azure disk ID")
+		if pv.Spec.PersistentVolumeReclaimPolicy == v1.PersistentVolumeReclaimDelete {
+			*claim.verifiedDiskName = name
+		}
 	}
 }

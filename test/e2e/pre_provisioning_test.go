@@ -68,6 +68,17 @@ var _ = ginkgo.Describe("Pre-Provisioned", func() {
 	})
 
 	ginkgo.Context("[single-az]", func() {
+		ginkgo.It("should import an independently copied Azure disk and read its original data [disk.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+			skipVolumeDeletion = true
+			skipIfUsingInTreeVolumePlugin()
+			skipIfTestingInWindowsCluster()
+			skipIfNotZRSSupported()
+			if driver.QADEnabled() {
+				ginkgo.Skip("requires controller-driven attachment")
+			}
+			testsuites.VerifyStaticDiskImport(ctx, cs, ns, driver.InitAzureDiskDriver())
+		})
+
 		ginkgo.It("should use a pre-provisioned volume and mount it as readOnly in a pod [disk.csi.azure.com][windows]", func(ctx ginkgo.SpecContext) {
 			// Az tests need to be changed to pass the right parameters for in-tree driver.
 			// Skip these tests until above is fixed.
@@ -292,9 +303,9 @@ var _ = ginkgo.Describe("Pre-Provisioned", func() {
 			test.Run(ctx, cs, ns)
 		})
 
-		ginkgo.It("should create an inline volume by in-tree driver [kubernetes.io/azure-disk]", func(ctx ginkgo.SpecContext) {
+		ginkgo.It("should preserve data across an in-tree inline volume remount in the CSI migration lane [kubernetes.io/azure-disk]", func(ctx ginkgo.SpecContext) {
 			if !isUsingInTreeVolumePlugin {
-				ginkgo.Skip("test case is only available for csi driver")
+				ginkgo.Skip("test case requires the in-tree Azure Disk volume API")
 			}
 			if !isTestingMigration {
 				ginkgo.Skip("test case is only available for migration test")
@@ -329,9 +340,14 @@ var _ = ginkgo.Describe("Pre-Provisioned", func() {
 				},
 			}
 
+			reader := pods[0]
+			reader.Cmd = "grep -qx 'hello world' /mnt/test-1/data"
+			if isWindowsCluster {
+				reader.Cmd = `if (-not (Select-String -Path C:\mnt\test-1\data.txt -SimpleMatch 'hello world' -Quiet)) { exit 1 }`
+			}
 			test := testsuites.PreProvisionedInlineVolumeTest{
 				CSIDriver: testDriver,
-				Pods:      pods,
+				Pods:      append(pods, reader),
 				DiskURI:   volumeID,
 				ReadOnly:  false,
 			}
